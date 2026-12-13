@@ -41,45 +41,60 @@ and PPO throughput measurements.
 
 ## Image maps: smooth walls, outline collision, repairs
 
-Checked on 2026-12-12, Windows 11, RTX 4070 Laptop GPU, Python 3.12, Warp 1.17.0.
-Full suite: **267 passed, 1 skipped** (209 passed, 1 skipped before).
+Checked on 2026-12-12 and 2026-12-13, Windows 11, RTX 4070 Laptop GPU, Python 3.12,
+Warp 1.17.0. Full suite: **293 passed, 1 skipped** (209 passed, 1 skipped before).
+PPO's code, presets and reward are unchanged; only the walls and collisions it trains
+against are new.
 
 Geometry:
 
 - On a ring of known radius (0.05 m/pixel), median LiDAR range error went from
   1.04 cm (walls traced along pixels) to about 0.2 cm; slanted walls pointed
-  13-27 degrees rms wrong before and under 4.3 degrees after. No wall moves more
-  than half a pixel.
+  13-27 degrees rms wrong before and 0.4-3.5 degrees after (drawn at 7, 17 and 33
+  degrees). No wall moves more than half a pixel.
 - Alongside a wall on `berlin`, the car was stopped 19 cm before touching it (the
-  0.29 m circle); contact is now reported within 4.5 cm of a real touch. In 6,000
-  random poses none overlapped a wall without contact.
+  0.29 m circle); contact is now reported within 2.5 cm of a real touch at rest and
+  3.7 cm at 6 m/s. In 6,000 random poses none overlapped a wall without contact.
 - All 11 maps in `maps/` import (5 before). Those 5 keep identical pixels and lap
   lines. A scripted follower at 1 m/s laps all 11 with no wall contact.
-- Image maps' LiDAR meshes have 4-12 times fewer triangles; training rollout on
+- The LiDAR meshes of those 5 have 6-12 times fewer triangles; training rollout on
   `berlin` stayed about 200k transitions/s (two runs sharing the GPU).
+- Importer bugs found in review are fixed and pinned in `test_map_import.py`; of the 11
+  maps only `stata_basement` changed (9 long thin marks kept as walls, same lap line).
+- The disparity controller laps `wavy_ring` 3.96 times in 120 s. On the other ten maps
+  it touches no wall, but comes to a stop on nine (all but `vegas`).
 
 Training (`train gpu`, 300 updates), each policy then driven 60 s from 512 spawn
 points in the new simulator. "Learned" means the policies lap the track instead
-of crashing or driving it backwards.
+of crashing or driving it backwards; crashes and laps are of the learned seeds.
 
-| Map | Simulator, wall warning distance | Seeds learned | Crashed | Laps in 60 s |
+| Map | Simulator | Seeds learned | Crashed | Laps in 60 s |
 | --- | --- | --- | --- | --- |
 | `IV_26` | old (circle, staircase walls) | 3 of 3 | 0.0-2.3% | 1.8-2.7 |
-| `IV_26` | new, 0.2 m | 1 of 5 | 1.8% | 4.0 |
-| `IV_26` | new, 0.36 m (used) | 5 of 5 | 0.0-1.4% | 3.6-4.0 |
+| `IV_26` | new | 4 of 5 | 0.0-1.8% | 2.9-4.0 |
 | `berlin` | old | 3 of 3 | 1.6-4.1% | 5.07-5.21 |
-| `berlin` | new, 0.36 m | 3 of 3 | 1.0-2.3% | 4.99-5.20 |
+| `berlin` | new | 3 of 3 | 0.0-1.2% | 5.15-5.21 |
+| `skirk` | new (did not import before) | 1 of 1 | 0.0% | 10.8 |
+| `my_map` | new (did not import before) | 1 of 1 | 2.7% | 3.3 |
+| `roboracer_map` | new (did not import before) | 0 of 2 | - | - |
 
-Maps that failed to import before, seed 0: `skirk` 11.4 laps (0.6% crashed),
-`my_map` 1.35 laps (0.2% crashed). `roboracer_map` is not learned by the `gpu`
-preset (3 seeds at 300 updates, 1 at 900) or `large` (2 seeds), though the
-follower drives it: a dead-end pocket at the end of its widest straight, beside a
-hairpin, is reached at speed and policies drive into it. With that pocket painted
-out of a scratch copy, 2 of 2 seeds learned (0.0-0.2% crashed, 3.65 laps); a 3 m/s
-top speed worked for 1 of 2.
+The fifth `IV_26` seed drives the track backwards. The reward's wall margin on image
+maps is still measured from the 0.29 m circle. Measuring it from the chassis outline
+instead was tried and left out, since it changes the reward: on `IV_26`, 1 of 5 seeds
+learned with the same 0.2 m margin and 5 of 5 with 0.36 m.
 
-Not checked: the real car, and whether real tracks' maps behave like these.
-Layered tracks behave as before.
+`roboracer_map` is not learned although the follower drives it: a dead-end pocket at
+the end of its widest straight, beside a hairpin, is reached at speed and policies
+drive into it. Longer runs, the `large` preset and other seeds did not help either,
+and painting the pocket out of a scratch copy did (2 of 2 seeds); those runs used the
+0.36 m outline margin.
+
+`Shanghai_map`'s hairpin was not learned by 3 seeds in the old simulator, nor by 3 in
+the new one with the 0.36 m outline margin.
+
+Not checked: the real car, whether real tracks' maps behave like these, and training
+on `levine`, `vegas`, `stata_basement`, `drawn` and `wavy_ring`. Layered tracks behave
+as before.
 
 ## PNG training maps
 
@@ -91,8 +106,8 @@ portable bitmap/route serialization. A one-beam scan hits the expected image
 wall in world coordinates without exhausting its march budget.
 
 Physics checks cover fused/unfused substep parity, the entire conservative chassis
-circle, and a deliberately oversized substep that would otherwise cross a thin
-wall between free endpoints. Episode checks cover CPU eager/graph parity,
+circle (replaced by the outline on 2026-12-12, above), and a deliberately oversized
+substep that would otherwise cross a thin wall between free endpoints. Episode checks cover CPU eager/graph parity,
 continuous signed progress across the route wrap, lap termination, selective
 resets, and exact next-transition equality after restoring the route cursor.
 The CLI completes PPO smoke training, resumes after the source PNG/JSON are

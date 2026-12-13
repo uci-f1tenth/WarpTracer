@@ -25,9 +25,10 @@ The room's static sensor mesh is built once from `Track.barriers()`, so wall dim
 and positions match physics and playback. A floor patch extends beyond the walls
 by the maximum sensing range. This covers floor hits while the car is inside the
 enclosure. The added ray-casting mesh has 50 triangles and is never rendered.
-PNG maps scan vertical walls traced halfway between free and occupied pixels, the
-same mesh replay draws. Layered tracks scan their road, wall and deck mesh (see
-[layered tracks](layers.md)).
+Image maps scan vertical walls traced between free and occupied pixels and smoothed
+by at most half a pixel, the same mesh replay draws and the same lines collision
+measures to (see [image maps](png-maps.md)). Layered tracks scan their road, wall
+and deck mesh (see [layered tracks](layers.md)).
 
 Each scan uses the composed **world-from-body × body-from-sensor** transform.
 The pose and ray-casting kernels run on the simulation device; sensing adds no

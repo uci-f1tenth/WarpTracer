@@ -18,17 +18,19 @@ uv run warptracer evaluate --view
 
 `map` checks the lap line and the car's clearance and writes
 `outputs/maps/<name>.png`: green is the route, orange shows its initial
-direction. `train` saves the same picture as `<output>/map.png`. Look at it
-before a long run.
+direction. `train --map` saves the same picture as `<output>/map.png`, and `demo`
+saves it as `outputs/<name>_map.png` when the import changed or ignored something.
+Look at it before a long run.
 
 Here `gpu` selects the 1,024-car **training settings**; `--map` replaces the default
 bridge figure eight. `large` selects 4,096 cars; `smoke` checks the path on CPU.
-`--map` takes the image, its `.yaml` or its `.json`; an image uses the `.json` or
-`.yaml` of the same name. The output directory is still `outputs/ppo`; use a different
-`--output` directory if you want to keep another experiment's checkpoints.
+`--map` takes the image, its `.yaml` or its `.json`. An image uses the scale and
+origin of the `.json` or `.yaml` of the same name; if that file names another image,
+yours is loaded and a note says so. The output directory is still `outputs/ppo`; use
+a different `--output` directory if you want to keep another experiment's checkpoints.
 
 The checkpoint embeds the occupancy bitmap, route, scale and origin. Evaluation
-and resume restore that geometry even if the original PNG/JSON files are moved.
+and resume restore that geometry even if the original files are moved.
 Resume cannot switch to a new map.
 
 ## Maps that need repair
@@ -38,21 +40,25 @@ change is printed, and the preview shows the original image on the left.
 
 | Problem | Repair |
 | --- | --- |
-| Road touches the image edge (there must be at least one non-white pixel all round) | Adds a wall border |
+| Road touches the image edge (a map used as drawn has at least one non-white pixel all round) | Adds a wall border |
 | Over four million pixels | Crops to the road, leaving world coordinates unchanged (images up to 25 million pixels) |
 | JPEG | Always cleaned, since compression blurs pixels |
 | Separate white areas | Keeps only the road; on outlines drawn on white paper, the road between them |
-| Specks on the road under 0.02 m² | Removed as noise. A real object that small goes too |
+| Specks on the road under 0.02 m² and 20 cm long | Removed as noise. A real object that small goes too |
 | No closed lap found, or one too close to a wall | A lap midway between the walls round the biggest obstacle, giving way round clutter |
 
 Dead ends, side rooms and open floor are fine. Some things cannot be guessed, and
 are reported instead:
 
 - **Several laps are possible:** the road splits round a free-standing wall 2 m or
-  longer with room for the car on both sides, such as a pit lane.
+  longer with room for the car on both sides, such as a pit lane. Objects in a side
+  room off the lap do not count.
 - **Several areas could be the road:** a second white area, at least a quarter as
-  big, also goes round something.
-- Nothing to drive round, or no lap wide enough for the car.
+  big, also goes round something, or a ring fills 20-50% of the infield of a road
+  that runs along the image's edge. (A ring that fills more is taken for a track drawn
+  on white paper, and one that fills less for something in the infield.)
+- Nothing to drive round (an obstacle of at least 0.25 m², or a divider at least 2 m
+  long), or no lap wide enough for the car.
 
 For the first two, give the lap you mean as a `centerline` (below).
 
@@ -61,9 +67,11 @@ a fast straight, beside a hairpin, trapped every training run on
 `maps/roboracer_map`: cars drive into it at speed. If such a pocket is not part of
 the real track, paint it black in the repaired copy and train on that.
 
-`map` also writes a repaired copy to `outputs/maps/repaired/<name>.png`, `.json`
-and `.csv`. If a repair is not what you meant, edit it (paint walls, change the
-CSV) and pass its `.json` to `--map`.
+When it repaired the map, `map` also writes the result to
+`outputs/maps/repaired/<name>.png`, `.json` and `.csv`. If a repair is not what you
+meant, edit it (paint walls, change the CSV) and pass its `.json` to `--map`. Running
+`map` on the original again keeps a copy that differs from the repair; delete or
+rename it to get a new one.
 
 ## Record a disparity drive
 
@@ -71,11 +79,12 @@ CSV) and pass its `.json` to `--map`.
 uv run warptracer demo --map maps/wavy_ring.png
 ```
 
-This drives the disparity controller on the map for 120 s and writes `outputs/<map name>.npz` and `.json`, including `lap_progress` along the
-route. `maps/wavy_ring.png` is a 20 x 20 m ring at 0.05 m/pixel whose centerline
-radius (6 m ± about 1.1 m) and lane width (1.6 to 2.4 m) vary with angle, so no
-two places look alike to a scan matcher; the controller laps it about 3.9 times
-in 120 s without wall contact. Maps with tight hairpins stop the controller; see
+This drives the disparity controller on the map for 120 s and writes
+`outputs/<map name>.npz` and `.json`, including `lap_progress` along the route.
+`maps/wavy_ring.png` is a 20 x 20 m ring at 0.05 m/pixel whose centerline radius
+(6 m ± about 1.1 m) and lane width (1.6 to 2.4 m) vary with angle, so no two places
+look alike to a scan matcher; the controller laps it just under 4 times in 120 s
+without wall contact. Maps with tight corners stop the controller; see
 [navigation](navigation.md).
 
 ## Colab
@@ -92,8 +101,14 @@ that case.
 
 From a `.yaml`, `image`, `resolution`, `origin` (x and y; yaw is not applied) and
 `negate` are used. Its free and occupied thresholds are not: only clearly white
-pixels are road, so unknown gray is always a wall. A `.json` beside the image
-wins over a `.yaml`. The sidecar `map --resolution` writes is deliberately small:
+pixels are road, so unknown gray is always a wall. ROS ignores keys it does not know,
+so the optional settings below can go in the `.yaml` too.
+
+With both a `.yaml` and a `.json`, the image uses the `.json` alone, unless that gives
+no `resolution`; then, and whenever you pass the `.yaml`, the `.yaml` decides and the
+`.json` only adds settings it lacks. So a `.json` of just
+`{"centerline": "my-track-centerline.csv"}` adds a lap line to a ROS map. The sidecar
+`map --resolution` writes is deliberately small:
 
 ```json
 {
@@ -102,7 +117,7 @@ wins over a `.yaml`. The sidecar `map --resolution` writes is deliberately small
 }
 ```
 
-Paths are relative to the sidecar. Optional settings:
+Paths are relative to that file. Optional settings:
 
 | Setting | Default | Meaning |
 | --- | --- | --- |
@@ -117,9 +132,9 @@ For ambiguous images, draw/supply an ordered route and set, for example,
 `"centerline": "my-track-centerline.csv"`. Include enough points to follow every
 corner. The importer resamples it at approximately 0.1 m and checks the whole
 loop's clearance. Where two laps are comparably likely it asks for one rather than
-choosing.
-Colors are converted to grayscale; decorative racing photos or colored track
-diagrams should first be converted into an occupancy mask.
+choosing. Colors are converted to grayscale; decorative racing photos or colored track
+diagrams should first be converted into an occupancy mask. A 16-bit image may hold
+10 to 16-bit data: the top of the range its brightest pixel falls in counts as white.
 
 ## Runtime behavior and limits
 
@@ -129,14 +144,17 @@ diagrams should first be converted into an occupancy mask.
   half a pixel. LiDAR casts against them (replay draws the same mesh) and
   collision measures distance to them, so the two agree.
 - Collision tests the outline of the 0.52 x 0.26 m chassis, sampled every 5 cm as
-  on layered tracks, at every 240 Hz substep. Contact is reported within 4.5 cm
-  of a real touch, and a move away from a wall is allowed. The car must fit at
-  every spawn point with 4.5 cm to spare.
+  on layered tracks, at every 240 Hz substep. Contact is reported within 2.5 cm
+  of a real touch at rest and 3.7 cm at 6 m/s, and a move away from a wall is
+  allowed. The car must fit at every spawn point with 4.5 cm to spare.
 - Cars spawn along the validated route with the existing small heading variation.
   Reward is signed continuous route-distance progress, with the existing failure,
   lap and timeout rules. Local segment projection preserves route order through
   nearby hairpins. Each full forward route length completes a lap and pays its
   bonus; the episode continues.
+- On lanes narrower than about 0.8 m, training's wall penalty (see [PPO](ppo.md))
+  outweighs the progress earned at 2 m/s even down the middle, so such a map may load
+  and still not be learnable.
 - Resolution controls physical scale, not resampling: resizing the image
   requires updating meters per pixel. Coarse pixels give coarser walls.
 - Checkpoints trained on an image map before December 2026 learned with a 0.29 m
