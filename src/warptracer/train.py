@@ -160,7 +160,7 @@ def main(argv=None):
         trainer.load_state_dict(state)
     args.output.mkdir(parents=True, exist_ok=True)
     checkpoint = args.output / "checkpoint.pt"
-    settings = {"preset": args.preset, "device": device, "episode": asdict(env.config), "ppo": asdict(config),
+    settings = {"preset": args.preset, "device": device, "episode": asdict(episode), "ppo": asdict(config),
                 "map": track.name,
                 "map_source": str(args.map) if args.map else None,
                 "additional_updates": updates, "starting_iteration": trainer.iteration,

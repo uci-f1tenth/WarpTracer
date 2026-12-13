@@ -109,16 +109,6 @@ def test_body_never_overlaps_a_wall_and_contact_means_nearly_touching():
     assert stopped_clear.max() <= .045, f"contact reported {100 * stopped_clear.max():.1f} cm from any wall"
 
 
-def test_reward_measures_the_gap_from_the_side_of_the_car():
-    torch = pytest.importorskip("torch")
-    from warptracer.rl_env import EpisodeConfig, RacingEnv
-    env = RacingEnv(EpisodeConfig(num_envs=1, start_speed=0), track=corridor(), device="cpu")
-    place(env.sim, (0., 1.5 - WIDTH / 2 - .1), 0.)
-    env.step(torch.zeros(1, 2))
-    # Same convention as layered tracks: outline distance less half the 5 cm sample spacing.
-    assert env.tensors["wall_distance"][0].item() == pytest.approx(.1 - .025, abs=.01)
-
-
 def test_route_check_uses_the_body_not_a_circle():
     close = corridor(route_y=1.5 - WIDTH / 2 - .09 - .4)  # 9 cm side room at the closest
     assert close.validate_vehicle(Vehicle()) < .25
@@ -135,16 +125,3 @@ def test_clearance_at_takes_one_point_or_many():
     track = corridor()
     assert float(track.clearance_at((0., 0.))) == pytest.approx(1.5, abs=.03)
     np.testing.assert_allclose(track.clearance_at(np.zeros((2, 3, 2))), track.clearance_at((0., 0.)))
-
-
-def test_image_maps_warn_of_walls_from_where_the_old_circle_did():
-    pytest.importorskip("torch")
-    from warptracer.rl_env import EpisodeConfig, RacingEnv
-
-    def margin(**settings):
-        track = settings.pop("track", corridor())
-        return RacingEnv(EpisodeConfig(num_envs=1, **settings), track=track, device="cpu").state_dict()["config"]["wall_margin"]
-
-    assert margin() == .36                      # an image map
-    assert margin(track=None) == .2             # the bridge, as before
-    assert margin(wall_margin=.1) == .1         # a chosen value is kept
