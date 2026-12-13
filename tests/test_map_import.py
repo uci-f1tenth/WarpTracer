@@ -161,6 +161,14 @@ def test_a_road_narrower_than_the_car_says_so(tmp_path):
         load_map(save(tmp_path, ring(inner=60, outer=66)))  # 30 cm lane
 
 
+def test_an_oversized_image_is_refused_before_its_pixels_are_read(tmp_path):
+    image = save(tmp_path, ring())
+    Image.new("1", (5001, 5000)).save(image)
+    image.write_bytes(image.read_bytes()[:60])  # the header survives, the pixels do not
+    with pytest.raises(ValueError, match="25 million pixels"):
+        load_map(image)
+
+
 # Pixels and lap line of every map that imported before this importer learned to repair:
 # (name, resolution of the sidecar `warptracer map` wrote, sha of the pixels, sha of the lap line).
 UNCHANGED = [

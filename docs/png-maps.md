@@ -39,7 +39,7 @@ change is printed, and the preview shows the original image on the left.
 | Problem | Repair |
 | --- | --- |
 | Road touches the image edge (there must be at least one non-white pixel all round) | Adds a wall border |
-| Over four million pixels | Crops to the road, leaving world coordinates unchanged (up to 25 million pixels after cropping) |
+| Over four million pixels | Crops to the road, leaving world coordinates unchanged (images up to 25 million pixels) |
 | JPEG | Always cleaned, since compression blurs pixels |
 | Separate white areas | Keeps only the road; on outlines drawn on white paper, the road between them |
 | Specks on the road under 0.02 m² | Removed as noise. A real object that small goes too |

@@ -314,6 +314,9 @@ def _read_free(path, negate, threshold):
     with Image.open(path) as image:
         if image.format not in ("PNG", "PPM", "JPEG", "BMP") or min(image.size) < 8:
             raise ValueError("Map image must be a PNG, PGM, JPEG or BMP of at least 8x8 pixels")
+        if image.width * image.height > MAX_CELLS:  # from the header, before any pixel is decoded
+            raise ValueError(f"Map image is {image.width}x{image.height}; the limit is "
+                             f"{MAX_CELLS // 1_000_000} million pixels")
         lossy, notes = image.format == "JPEG", []
         if image.mode.startswith("I") and np.asarray(image).max() > 255:
             image = Image.fromarray((np.asarray(image) >> 8).astype(np.uint8))

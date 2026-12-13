@@ -42,7 +42,7 @@ and PPO throughput measurements.
 ## Image maps: smooth walls, outline collision, repairs
 
 Checked on 2026-12-12, Windows 11, RTX 4070 Laptop GPU, Python 3.12, Warp 1.17.0.
-Full suite: **266 passed, 1 skipped** (209 passed, 1 skipped before).
+Full suite: **267 passed, 1 skipped** (209 passed, 1 skipped before).
 
 Geometry:
 
