@@ -94,7 +94,7 @@ def integrate_layers(poses: wp.array(dtype=wp.transform), motion: wp.array(dtype
         hit = 0
         if wp.isfinite(b[0]) and wp.isfinite(b[1]):
             # Chassis outline against this layer's walls only, padded by half the
-            # substep travel. Unlike the flat map, a move that increases clearance
+            # substep travel. As on image maps, a move that increases clearance
             # is allowed, so a car touching a wall can still steer away.
             forward = wp.quat_rotate(wp.transform_get_rotation(pose), wp.vec3(1.0, 0.0, 0.0))
             before = box_clearance(clearance, layer, origin, cell, a, wp.atan2(forward[1], forward[0]),

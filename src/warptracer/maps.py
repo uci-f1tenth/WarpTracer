@@ -7,6 +7,7 @@ A map that imports as drawn is used unchanged; one that cannot is repaired
 """
 from collections import deque
 from dataclasses import asdict
+from io import BytesIO
 import json
 from pathlib import Path
 
@@ -15,8 +16,9 @@ from PIL import Image, ImageDraw
 from scipy.ndimage import convolve, gaussian_filter1d, label, map_coordinates
 from scipy.spatial import cKDTree
 from skimage.morphology import skeletonize
+import yaml
 
-from .map_repair import lap_route, repair
+from .map_repair import BORDER, lap_route, repair
 from .scene import Vehicle
 from .walls import trace_walls, wall_distance
 
@@ -30,6 +32,7 @@ _MIN_LOOP_COVERAGE = 0.9
 # The collision check's pad (half its 5 cm outline spacing) plus 2 cm to spawn in.
 MIN_BODY_GAP = .045
 IMAGE_SUFFIXES = (".png", ".pgm", ".jpg", ".jpeg", ".bmp")
+SETTINGS = ("image", "resolution", "origin", "free_threshold", "negate", "wall_height", "centerline", "reverse")
 MAX_CELLS = 25_000_000
 # Larger images are cropped to their road before anything else.
 _AS_DRAWN_CELLS = 4_000_000
@@ -166,7 +169,9 @@ class MapTrack:
         self.origin = tuple(float(x) for x in origin)
         self.barrier_height = float(wall_height)
         self.name = str(name)
-        if (self.free.ndim != 2 or min(self.free.shape) < 8 or self.free.size > MAX_CELLS
+        # An image at the limit may have had a wall border added.
+        inner = np.maximum(np.array(self.free.shape) - 2 * BORDER, 1)
+        if (self.free.ndim != 2 or min(self.free.shape) < 8 or inner.prod() > MAX_CELLS
                 or not self.free.any() or not np.isfinite(self.resolution) or self.resolution <= 0
                 or len(self.origin) != 2 or not np.isfinite(self.origin).all()
                 or not np.isfinite(self.barrier_height) or self.barrier_height <= 0):
@@ -276,36 +281,64 @@ def _read_ros_yaml(path):
     """A ROS map_server description as map settings, and notes on anything in it left unused.
 
     Its free/occupied thresholds are not used: only clearly white pixels are road, so that
-    unknown grey is always a wall.
+    unknown grey is always a wall. ROS ignores keys it does not know, so the settings only a
+    JSON usually holds (centerline, reverse, ...) may be given here too.
     """
-    settings = {}
-    for line in path.read_text().splitlines():
-        key, _, value = line.split("#", 1)[0].partition(":")
-        if value.strip():
-            settings[key.strip()] = value.strip().strip("'\"")
-    if "image" not in settings or "resolution" not in settings:
+    try:
+        given = yaml.safe_load(path.read_bytes())
+    except yaml.YAMLError as error:
+        raise ValueError(f"{path.name} is not valid YAML: {error}") from error
+    if not isinstance(given, dict) or "image" not in given or "resolution" not in given:
         raise ValueError(f"{path.name} is not a ROS map description: it needs image and resolution")
-    origin = [float(v) for v in settings.get("origin", "[0, 0, 0]").strip("[]").split(",")]
-    config = {"image": settings["image"], "resolution": float(settings["resolution"]), "origin": origin[:2],
-              "negate": settings.get("negate", "0").lower() in ("1", "true")}
-    turned = len(origin) > 2 and origin[2] != 0
-    return config, ["the origin's yaw is not applied (it affects world coordinates only)"] if turned else []
+    config = {key: given[key] for key in SETTINGS if key in given}
+    origin = given.get("origin", [0., 0., 0.])
+    try:
+        config["resolution"] = float(given["resolution"])
+        x, y, *yaw = (float(v) for v in origin)
+    except (TypeError, ValueError) as error:
+        raise ValueError(f"{path.name}: resolution must be a number and origin [x, y, yaw]") from error
+    if "origin" in given:
+        config["origin"] = [x, y]
+    if "negate" in given:
+        config["negate"] = str(given["negate"]).lower() in ("1", "true")
+    return config, ["the origin's yaw is not applied (it affects world coordinates only)"] if any(yaw) else []
 
 
 def _find_settings(path):
-    """(settings, their folder, map name, notes) for a JSON, ROS YAML or bare image path."""
-    if path.suffix.lower() in IMAGE_SUFFIXES:
-        beside = [p for p in map(path.with_suffix, (".json", ".yaml", ".yml")) if p.exists()]
-        if not beside:
-            if not path.exists():
-                raise FileNotFoundError(f"No such map: {path}")
-            raise ValueError(f"No scale for {path.name}: put {path.stem}.yaml beside it, or run "
-                             f"`warptracer map {path} --resolution <meters per pixel>`")
-        path = beside[0]
-    if path.suffix.lower() in (".yaml", ".yml"):
-        config, notes = _read_ros_yaml(path)
-    else:
-        config, notes = json.loads(path.read_text()), []
+    """(settings, their folder, map name, notes) for a JSON, ROS YAML or image path.
+
+    An image takes its settings from the JSON or YAML of the same name. A JSON that gives no
+    resolution only adds to the YAML beside it, as does any JSON beside a YAML that was passed.
+    """
+    suffix = path.suffix.lower()
+    is_image, is_yaml = suffix in IMAGE_SUFFIXES, suffix in (".yaml", ".yml")
+    sidecar = path.with_suffix(".json") if is_image or is_yaml else path
+    described = [path] if is_yaml else [p for p in map(path.with_suffix, (".yaml", ".yml")) if p.exists()]
+    config, notes, source = {}, [], sidecar
+    if sidecar == path or sidecar.exists():
+        config = json.loads(sidecar.read_text())
+        if not isinstance(config, dict):
+            raise ValueError("Map JSON must be an object with image and resolution")
+    elif not described:
+        if not path.exists():
+            raise FileNotFoundError(f"No such map: {path}")
+        raise ValueError(f"No scale for {path.name}: put {path.stem}.yaml beside it, or run "
+                         f"`warptracer map {path} --resolution <meters per pixel>`")
+    if is_yaml or (described and "resolution" not in config):
+        source = described[0]
+        ros, notes = _read_ros_yaml(source)
+        added = sorted(set(config) - set(ros))
+        if added:
+            notes.append(f"{', '.join(added)} taken from {sidecar.name}")
+        config = {**config, **ros}
+    if is_image and path.exists():
+        named = config.get("image", path.name)
+        if isinstance(named, str):
+            other = path.parent / named
+            if not (other.exists() and other.samefile(path)):
+                notes.append(f"{source.name} names {named}; used {path.name}, as asked, with that file's scale and origin")
+                config = {**config, "image": path.name}
+            config.setdefault("image", path.name)
     return config, path.parent, path.stem, notes
 
 
@@ -319,8 +352,11 @@ def _read_free(path, negate, threshold):
                              f"{MAX_CELLS // 1_000_000} million pixels")
         lossy, notes = image.format == "JPEG", []
         if image.mode.startswith("I") and np.asarray(image).max() > 255:
-            image = Image.fromarray((np.asarray(image) >> 8).astype(np.uint8))
-            notes.append("16-bit image scaled to 8 bits (WarpTracer once clipped these, reading grey as road)")
+            values = np.asarray(image).astype(np.int64)
+            white = 2 ** int(values.max()).bit_length() - 1  # 10, 12 and 14-bit data come in 16-bit files too
+            image = Image.fromarray((values * 255 // white).astype(np.uint8))
+            notes.append(f"16-bit image read with {white} as white (WarpTracer once clipped these, "
+                         "reading grey as road)")
         rgba = np.array(image.convert("RGBA"))
     intensity = np.asarray(Image.fromarray(rgba).convert("L"), dtype=float) / 255
     if negate:
@@ -328,7 +364,7 @@ def _read_free(path, negate, threshold):
     return np.flipud((intensity >= threshold) & (rgba[:, :, 3] == 255)).T.copy(), lossy, notes
 
 
-def _build(free, config, origin, folder, name, find_route):
+def _build(free, config, origin, folder, name, find_route, vehicle):
     """A MapTrack from a road grid, with the settings' centerline or one from find_route."""
     resolution = config["resolution"]
     if config.get("centerline"):
@@ -343,27 +379,25 @@ def _build(free, config, origin, folder, name, find_route):
         route = route[::-1].copy()
     track = MapTrack(free, resolution, origin, route, wall_height=config.get("wall_height", 1.), name=name)
     if not config.get("centerline"):
-        track.validate_vehicle(Vehicle())
+        track.validate_vehicle(vehicle)
     return track
 
 
-def load_map(path):
+def load_map(path, vehicle=None):
     """Load an occupancy image map, or a layered Cartographer map's <prefix>_layers.json.
 
     Takes a JSON map description, a ROS map_server YAML, or a PNG/PGM/JPEG/BMP with
     either beside it under the same name. A map that cannot be imported as drawn is
-    repaired; the returned track's notes say how.
+    repaired; the returned track's notes say how. An inferred lap must fit the vehicle, by
+    default the standard car; repairs always leave room for the standard car.
     """
-    path = Path(path)
+    path, vehicle = Path(path), vehicle or Vehicle()
     if path.name.endswith("_layers.json"):
         from .scan_layers import load_layered_map
         return load_layered_map(path)
     config, folder, name, notes = _find_settings(path)
-    if not isinstance(config, dict):
-        raise ValueError("Map JSON must be an object with image and resolution")
-    allowed = {"image", "resolution", "origin", "free_threshold", "negate", "wall_height", "centerline", "reverse"}
-    if set(config) - allowed:
-        raise ValueError(f"Unknown map settings: {sorted(set(config) - allowed)}")
+    if set(config) - set(SETTINGS):
+        raise ValueError(f"Unknown map settings: {sorted(set(config) - set(SETTINGS))}")
     resolution = config.get("resolution")
     if type(resolution) not in (float, int) or not np.isfinite(resolution) or resolution <= 0:
         raise ValueError("Map JSON requires resolution: meters per pixel, e.g. 0.05")
@@ -386,7 +420,7 @@ def load_map(path):
     problem = None
     if not lossy and free.size <= _AS_DRAWN_CELLS:
         try:
-            track = _build(free, config, origin, folder, name, _automatic_route)
+            track = _build(free, config, origin, folder, name, _automatic_route, vehicle)
             track.notes, track.image = notes, image
             return track
         except ValueError as error:
@@ -399,7 +433,7 @@ def load_map(path):
             through = through[((through >= 0) & (through < free.shape)).all(axis=1)]
         cleaned, offset, changes = repair(free, resolution, through)
         track = _build(cleaned, config, origin + offset * resolution, folder, name,
-                       lambda grid: lap_route(grid, resolution))
+                       lambda grid: lap_route(grid, resolution), vehicle)
     except ValueError as error:
         if problem is None:
             raise
@@ -472,16 +506,26 @@ def save_preview(track, path):
 
 
 def export_map(track, stem):
-    """Write a track as a plain map (PNG, JSON, centerline CSV) that can be edited and reused."""
+    """Write a track as a plain map (PNG, JSON, centerline CSV) that can be edited and reused.
+
+    Returns the JSON's path and whether it was written: files already there that say
+    something else, such as a copy edited by hand, are never replaced.
+    """
     stem = Path(stem)
-    stem.parent.mkdir(parents=True, exist_ok=True)
     image, line, config = (stem.parent / f"{stem.name}{suffix}" for suffix in (".png", ".csv", ".json"))
-    Image.fromarray(np.flipud(track.free.T).astype(np.uint8) * 255).save(image)
-    np.savetxt(line, track.route, delimiter=",")
-    config.write_text(json.dumps({"image": image.name, "resolution": track.resolution,
-                                  "origin": list(track.origin), "wall_height": track.barrier_height,
-                                  "centerline": line.name}, indent=2) + "\n")
-    return config
+    pixels, lap = BytesIO(), BytesIO()
+    Image.fromarray(np.flipud(track.free.T).astype(np.uint8) * 255).save(pixels, format="PNG")
+    np.savetxt(lap, track.route, delimiter=",")
+    settings = json.dumps({"image": image.name, "resolution": track.resolution, "origin": list(track.origin),
+                           "wall_height": track.barrier_height, "centerline": line.name}, indent=2) + "\n"
+    files = {image: pixels.getvalue(), line: lap.getvalue(), config: settings.encode()}
+    plain = lambda data: data.replace(b"\r\n", b"\n")
+    if any(path.exists() and plain(path.read_bytes()) != plain(data) for path, data in files.items()):
+        return config, False
+    stem.parent.mkdir(parents=True, exist_ok=True)
+    for path, data in files.items():
+        path.write_bytes(data)
+    return config, True
 
 
 def main(argv=None):
@@ -517,5 +561,9 @@ def main(argv=None):
     if track.repaired:
         stem = output.parent / "repaired" / track.name
         if stem.with_name(f"{stem.name}.png").resolve() != track.image.resolve():
-            copy = export_map(track, stem)
-            print(f"Repaired copy (edit it if needed, then pass it to --map): {copy}")
+            copy, written = export_map(track, stem)
+            if written:
+                print(f"Repaired copy (edit it if needed, then pass it to --map): {copy}")
+            else:
+                print(f"Kept the repaired copy already there, which differs from this repair: {copy}. "
+                      "Delete or rename its files to get a new one")

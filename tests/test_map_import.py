@@ -322,3 +322,150 @@ def test_resolution_does_not_override_a_yaml(tmp_path, capsys):
     with pytest.raises(SystemExit):
         main([str(image), "--resolution", ".1"])
     assert "m.yaml" in capsys.readouterr().err and not image.with_suffix(".json").exists()
+
+
+def test_map_command_keeps_a_repaired_copy_that_was_edited(tmp_path, capsys):
+    from warptracer.maps import main
+    command = [str(needs_repair(tmp_path)), "--output", str(tmp_path / "out/m.png")]
+    main(command)
+    copy = tmp_path / "out/repaired/m.png"
+    pixels = np.array(Image.open(copy))
+    pixels[:30] = 0  # a wall painted in by hand
+    Image.fromarray(pixels).save(copy)
+    edited, lap = copy.read_bytes(), copy.with_suffix(".csv").read_bytes()
+    capsys.readouterr()
+    main(command)
+    assert copy.read_bytes() == edited and copy.with_suffix(".csv").read_bytes() == lap
+    assert "kept" in capsys.readouterr().out.lower()
+
+
+def test_the_image_passed_is_the_one_loaded(tmp_path):
+    save(tmp_path, ring(), suffix=".pgm", origin=[-3., 2., 0.])  # m.yaml names m.pgm
+    cleaned = save(tmp_path, ring(inner=70), yaml=False)         # m.png, edited from it
+    track = load_map(cleaned)
+    np.testing.assert_array_equal(track.free, ring(inner=70))
+    assert track.image == cleaned and track.origin == (-3., 2.)
+    assert any("m.pgm" in note for note in track.notes)
+    np.testing.assert_array_equal(load_map(tmp_path / "m.yaml").free, ring())
+
+
+def cropped_circuit(inner, outer):
+    """A 15 m square circuit, 2.5 m wide, cropped to its outer edge, with a white ring in its infield."""
+    free = np.ones((300, 300), bool)
+    free[50:250, 50:250] = False
+    return free | ring((300, 300), (150, 150), inner, outer)
+
+
+def test_a_tightly_cropped_road_is_not_taken_for_paper(tmp_path):
+    track = load_map(save(tmp_path, cropped_circuit(28, 42)))
+    check_drivable(track)
+    assert track.route_length > 40 and winds_round(track.route, np.array((150, 150)) * RES) == 1
+
+
+def test_a_big_ring_inside_a_cropped_road_asks_which_is_the_track(tmp_path):
+    with pytest.raises(ValueError, match="Several white areas"):
+        load_map(save(tmp_path, cropped_circuit(40, 75)))
+
+
+@pytest.mark.parametrize("resolution,length", [(.05, 7), (.02, 48)])
+def test_a_thin_wall_on_the_road_is_not_a_speck(tmp_path, resolution, length):
+    scale = round(.05 / resolution)
+    size = 200 * scale
+    free = ring((size, size), (size // 2, size // 2), 50 * scale, 101 * scale)  # needs repair
+    start = size // 2 - length // 2
+    free[start:start + length, 24 * scale] = False  # one pixel thick, 35 cm and 96 cm long
+    track = load_map(save(tmp_path, free, resolution=resolution))
+    check_drivable(track)
+    assert track.clearance_at(np.array((size / 2, 24 * scale + .5)) * resolution) < .03
+
+
+@pytest.mark.parametrize("origin", ["\n- -10.5\n- -20.25\n- 0.0", " [-10.5,\n  -20.25, 0.0]", " [-10.5, -20.25, 0]  # map frame"],
+                         ids=["block", "two lines", "one line"])
+def test_a_yaml_origin_is_read_however_it_is_written(tmp_path, origin):
+    image = save(tmp_path, ring())
+    image.with_suffix(".yaml").write_text(f"image: m.png\nresolution: 0.05\norigin:{origin}\nnegate: 0\n")
+    assert load_map(image).origin == (-10.5, -20.25)
+
+
+@pytest.mark.parametrize("text", ["image: m.png\nresolution: 0.05\norigin: 3\n", "image: [m.png\n", "just text\n"])
+def test_a_broken_yaml_says_so(tmp_path, text):
+    image = save(tmp_path, ring())
+    image.with_suffix(".yaml").write_text(text)
+    with pytest.raises(ValueError, match="m.yaml|origin"):
+        load_map(image)
+
+
+def test_a_long_object_in_a_side_room_does_not_split_the_lap(tmp_path):
+    free = np.zeros((420, 220), bool)
+    free[10:250, 10:190] = True
+    free[50:210, 50:150] = False     # the block the lap goes round
+    free[250:254, 85:115] = True     # a 1.5 m doorway
+    free[254:394, 30:170] = True     # into a 7 m room
+    free[320:323, 75:125] = False    # with a 2.5 m bench standing in it
+    track = load_map(save(tmp_path, free))
+    check_drivable(track)
+    assert winds_round(track.route, np.array((130, 100)) * RES) == 1
+    assert track.route[:, 0].max() < 254 * RES  # the lap stays out of the room
+
+
+@pytest.mark.parametrize("suffix,edge", [(".jpg", 10), (".png", 0)], ids=["jpeg", "touching the edge"])
+def test_a_lap_goes_round_a_thin_divider(tmp_path, suffix, edge):
+    free = np.zeros((180 + 2 * edge, 90 + 2 * edge), bool)
+    free[edge:edge + 180, edge:edge + 90] = True
+    free[edge + 50:edge + 130, edge + 45] = False  # 4 m long, one pixel thick
+    track = load_map(save(tmp_path, free, suffix=suffix))
+    check_drivable(track)
+    middle = track.route.mean(axis=0)
+    assert track.route_length > 10 and winds_round(track.route, middle) == 1
+    assert track.route[:, 0].max() - track.route[:, 0].min() > 4.
+
+
+@pytest.mark.parametrize("white", [1023, 4095, 16383, 65535])
+def test_a_sixteen_bit_image_is_read_by_its_own_white(tmp_path, white):
+    values = np.where(picture(ring()) > 0, white, int(.3 * white)).astype(np.uint16)  # unknown space is grey
+    Image.fromarray(values).save(tmp_path / "m.png")
+    (tmp_path / "m.yaml").write_text("image: m.png\nresolution: 0.05\n")
+    np.testing.assert_array_equal(load_map(tmp_path / "m.png").free, ring())
+
+
+@pytest.mark.parametrize("settings", ["whole", "lap only", "in the yaml"])
+@pytest.mark.parametrize("passed", [".png", ".yaml"])
+def test_a_centerline_counts_whichever_file_is_passed(tmp_path, settings, passed):
+    image = pit_lane(tmp_path, origin=[2., 3., 0.])
+    x, y = 30 * RES, 23 * RES
+    corners = [(x, y), (270 * RES, y), (270 * RES, 145 * RES), (x, 145 * RES)]
+    np.savetxt(tmp_path / "lap.csv", np.array(corners) + (2., 3.), delimiter=",")
+    if settings == "in the yaml":
+        with image.with_suffix(".yaml").open("a") as file:
+            file.write("centerline: lap.csv\n")
+    else:
+        whole = {"image": image.name, "resolution": RES, "origin": [2., 3.]} if settings == "whole" else {}
+        image.with_suffix(".json").write_text(json.dumps({**whole, "centerline": "lap.csv"}))
+    track = load_map(image.with_suffix(passed))
+    check_drivable(track)
+    assert track.origin == (2., 3.)
+    assert track.route[:, 1].min() == pytest.approx(3. + y, abs=.01)
+
+
+def test_a_yaml_keeps_its_own_scale_beside_a_json(tmp_path):
+    image = save(tmp_path, ring(), resolution=.04, origin=[1., 2., 0.])
+    image.with_suffix(".json").write_text(json.dumps({"image": image.name, "resolution": .05}))
+    track = load_map(image.with_suffix(".yaml"))
+    assert track.resolution == .04 and track.origin == (1., 2.)
+
+
+def test_an_image_at_the_size_limit_can_still_get_a_border(tmp_path, monkeypatch):
+    from warptracer import maps
+    monkeypatch.setattr(maps, "MAX_CELLS", 200 * 200)
+    track = load_map(needs_repair(tmp_path))  # 200 x 200, and its road touches the edge
+    assert track.free.size > 200 * 200
+
+
+def test_a_smaller_car_can_load_a_narrower_lane(tmp_path):
+    image = save(tmp_path, ring(inner=60, outer=68))  # a 40 cm lane
+    with pytest.raises(ValueError, match="clearance"):
+        load_map(image)
+    small = Vehicle(length=.12, width=.06)
+    track = load_map(image, vehicle=small)
+    assert track.notes == []
+    track.validate_vehicle(small)

@@ -3,21 +3,27 @@
 Only maps that cannot be imported as drawn come here (see maps.load_map). Grids are
 [x, y] with True on free space; routes are returned in cell coordinates.
 """
+import networkx as nx
 import numpy as np
 from scipy.ndimage import binary_fill_holes, distance_transform_edt, find_objects, label
 from skimage.graph import MCP_Geometric
+from skimage.morphology import skeletonize
 
 from .walls import smooth
 
 EIGHT = np.ones((3, 3), dtype=int)
 BORDER = 10            # cells of wall put round the cropped map
-SPECK_M2 = .02         # an obstacle on the road smaller than this is scan or drawing noise
-ISLAND_M2 = .25        # the smallest thing a lap can go round
+SPECK_M2 = .02         # an obstacle on the road smaller than this is scan or drawing noise,
+SPECK_M = .2           # unless it is this long: thin walls cover little area
+ISLAND_M2 = .25        # the smallest thing a lap can go round, unless it is as long as DIVIDER_M
 RIVAL_SHARE = .25      # another area this big, relative to the largest, could be the road instead
-PAPER_SHARE = .5       # an area covering this much of the image's edge is the paper round a drawing
+PAPER_SHARE = .5       # an area covering this much of the image's edge may be the paper round a drawing
+DRAWN_SHARE = .5       # it is if a ring covers this much of the hole in it,
+INFIELD_SHARE = .2     # and is itself the road if the ring covers less than this
 DIVIDER_M = 2.         # a free-standing wall this long, passable either side, splits the lap in two
 NEEDS = (.30, .21)     # m from a wall a lap keeps: with room to spare, else the least the car takes
 COMFORT = .6           # m: a lap is nudged away from walls nearer than this
+GIVE_LAP = 'save the lap you mean as a CSV of x,y points and name it as "centerline" in a .json beside the map'
 
 
 def _road(free, resolution, through):
@@ -40,12 +46,21 @@ def _road(free, resolution, through):
         filled = binary_fill_holes(labels == index).sum()
         if (filled - sizes[index]) * resolution ** 2 >= ISLAND_M2:
             rings[int(index)] = filled
-    if np.bincount(edge[edge > 0], minlength=1).max(initial=0) >= PAPER_SHARE * len(edge) and rings:
-        # The track is drawn on white paper: the road is the ring that surrounds the most.
-        return labels == max(rings, key=rings.get), count - 1
-    if any(index != largest and sizes[index] >= RIVAL_SHARE * sizes[largest] for index in rings):
-        raise ValueError("Several white areas could be the road. Paint out the others, or give the lap you "
-                         "mean as a centerline CSV in the map's JSON")
+    rival = any(index != largest and sizes[index] >= RIVAL_SHARE * sizes[largest] for index in rings)
+    along_edge = np.bincount(edge[edge > 0], minlength=1)
+    if along_edge.max() >= PAPER_SHARE * len(edge) and rings:
+        # Either the track is drawn on white paper, and the road is the ring that surrounds the
+        # most, or the image is cropped to the road, and that ring is something in its infield.
+        # A drawn track fills the hole it leaves in the paper.
+        ring, paper = max(rings, key=rings.get), labels == np.argmax(along_edge)
+        holes, _ = label(binary_fill_holes(paper) & ~paper, structure=EIGHT)
+        hole = holes[tuple(np.argwhere(labels == ring)[0])]
+        share = rings[ring] / (holes == hole).sum() if hole else 1.
+        if share >= DRAWN_SHARE or sizes[ring] > paper.sum():
+            return labels == ring, count - 1
+        rival |= share >= INFIELD_SHARE
+    if rival:
+        raise ValueError(f"Several white areas could be the road. Paint out the others, or {GIVE_LAP}")
     return labels == largest, count - 1
 
 
@@ -69,14 +84,45 @@ def repair(free, resolution, through=None):
         notes.append("added a wall border: the road touched the image edge")
     blobs, _ = label(~road, structure=EIGHT)
     areas = np.bincount(blobs.ravel()) * resolution ** 2
-    specks = (areas < SPECK_M2) & (np.arange(len(areas)) > 0)
+    specks = (areas < SPECK_M2) & (_lengths(blobs) * resolution < SPECK_M) & (np.arange(len(areas)) > 0)
     specks[np.unique(np.r_[blobs[0], blobs[-1], blobs[:, 0], blobs[:, -1]])] = False
     if specks.any():
         road |= specks[blobs]
-        notes.append(f"removed {specks.sum()} speck(s) on the road, each under {SPECK_M2} m2")
+        notes.append(f"removed {specks.sum()} speck(s) on the road, each under {SPECK_M2} m2 and {SPECK_M} m long")
     if road.size < free.size:
         notes.append(f"cropped {free.shape[0]} x {free.shape[1]} pixels to {road.shape[0]} x {road.shape[1]}")
     return road, offset, notes
+
+
+def _lengths(blobs):
+    """Longest side of each label's bounding box, in cells, by label (0 for the background)."""
+    boxes = find_objects(blobs)
+    return np.array([0] + [0 if box is None else max(side.stop - side.start for side in box) for box in boxes])
+
+
+def _splits_the_lap(passable, island, outside, obstacles):
+    """Which of the obstacles (a cell of each) a lap round the island could pass on either side.
+
+    One in a side room cannot: a lap would have to leave by the door it came in by. Two ways
+    are on a common lap when the middle lines of the road put them in one biconnected part.
+    """
+    pixels = {tuple(p) for p in np.argwhere(skeletonize(passable)).tolist()}
+    lines = nx.Graph((p, q) for p in pixels for q in ((p[0] + 1, p[1] - 1), (p[0] + 1, p[1]),
+                                                      (p[0] + 1, p[1] + 1), (p[0], p[1] + 1)) if q in pixels)
+    inside, beyond = tuple(np.argwhere(island)[0]), tuple(np.argwhere(outside)[0])
+    off_island, off_outside = np.zeros(len(obstacles), bool), np.zeros(len(obstacles), bool)
+    for part in nx.biconnected_components(lines):
+        if len(part) < 4:
+            continue
+        loop = np.zeros(passable.shape, bool)
+        loop[tuple(np.array(list(part)).T)] = True
+        regions, _ = label(~loop)
+        if regions[inside] == regions[beyond]:
+            continue  # it does not go round the island
+        at = np.array([regions[cell] for cell in obstacles])
+        off_island |= at != regions[inside]
+        off_outside |= at != regions[beyond]
+    return off_island & off_outside
 
 
 def _obstacles(free, clearance, resolution):
@@ -86,20 +132,24 @@ def _obstacles(free, clearance, resolution):
     outer = np.unique(np.r_[blobs[0], blobs[-1], blobs[:, 0], blobs[:, -1]])
     areas[0] = 0
     areas[outer] = 0
-    if areas.max() < ISLAND_M2:
-        raise ValueError("Cannot infer a closed route: the road does not go round anything")
-    island, outside = blobs == np.argmax(areas), np.isin(blobs, outer[outer > 0])
+    size = areas
+    if areas.max() < ISLAND_M2:  # a thin divider covers little, however long it is
+        size = np.where(areas > 0, _lengths(blobs) * resolution, 0)
+        if size.max() < DIVIDER_M:
+            raise ValueError("Cannot infer a closed route: the road does not go round anything")
+    island, outside = blobs == np.argmax(size), np.isin(blobs, outer[outer > 0])
     # Anything else with room for the car on both sides offers a second way to go. Past a box
     # that hardly matters; along a long wall, such as a pit lane's, it is a different lap.
     zones, _ = label(clearance < NEEDS[-1], structure=EIGHT)
     standing = np.where(free | np.isin(zones, np.unique(zones[island | outside])), 0, zones)
-    for box in find_objects(standing):
-        if box is None:
-            continue
-        length = max(side.stop - side.start for side in box) * resolution
-        if length >= DIVIDER_M:
-            raise ValueError(f"Several laps are possible: the road splits round a wall {length:.0f} m long. "
-                             "Give the one you mean as a centerline CSV in the map's JSON")
+    lengths = _lengths(standing) * resolution
+    long = np.nonzero(lengths >= DIVIDER_M)[0]
+    if len(long):
+        cells = [tuple(np.argwhere(standing == index)[0]) for index in long]
+        long = long[_splits_the_lap(clearance >= NEEDS[-1], island, outside, cells)]
+    if len(long):
+        raise ValueError(f"Several laps are possible: the road splits round a wall {lengths[long].max():.0f} m "
+                         f"long. To choose, {GIVE_LAP}")
     return island, outside
 
 
