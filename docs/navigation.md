@@ -44,13 +44,11 @@ the flat test room is rejected. These are prototype heuristics, not a collision
 guarantee or a racing policy. There is no reversing/recovery planner: a blocked or
 narrow situation can leave the car stopped. No map, localization, reward or PPO is used.
 
-PNG maps (`uv run warptracer demo --map maps/wavy_ring.png`) collide with a
-circle enclosing the chassis (radius about
-0.29 m), so disparities are extended by that radius plus `safety_margin`
-instead of half the car width; otherwise the chosen ray grazes the inner wall
-closer than the collision circle allows. The controller laps smooth tracks such
-as `maps/wavy_ring.png`, but tight hairpins (IV_26, berlin)
-still stop it, because it cannot reverse.
+Image maps (`uv run warptracer demo --map maps/wavy_ring.png`) collide with the
+chassis outline, as layered tracks do, so disparities are extended by half the car
+width plus `safety_margin` on both. The controller laps smooth tracks such as
+`maps/wavy_ring.png`, but tight hairpins can still stop it, because it cannot
+reverse.
 
 We also reviewed the controller in
 [uci-f1tenth/race_stack](https://github.com/uci-f1tenth/race_stack/blob/main/disparity_extender/disparity_extender/disparity_extender.py).

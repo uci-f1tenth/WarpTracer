@@ -1,20 +1,66 @@
 """Flat map collision and continuous route projection on the device."""
 import warp as wp
-from .lean import BicycleParams, bicycle_step
+from .lean import BicycleParams, bicycle_step, outline_point
 
 wp.set_module_options({"enable_backward": False})
+
+OUTLINE_SPACING = .05  # m between chassis outline samples, as integrate_layers checks collisions
+AWAY_TOLERANCE = 1.0e-5  # m
 
 
 @wp.func
 def map_clearance(grid: wp.array2d(dtype=float), origin: wp.vec2, cell: float, p: wp.vec3):
+    """Distance to the nearest wall, bilinear between pixel centres; -1 off the map."""
     fx = (p[0] - origin[0]) / cell - .5
     fy = (p[1] - origin[1]) / cell - .5
-    x, y = int(wp.floor(fx + .5)), int(wp.floor(fy + .5))
     value = float(-1.0)
-    if x >= 0 and y >= 0 and x < grid.shape[0] and y < grid.shape[1]:
-        offset = wp.vec2(fx - float(x), fy - float(y)) * cell
-        value = grid[x, y] - wp.length(offset)
+    if fx >= 0.0 and fy >= 0.0 and fx <= float(grid.shape[0] - 1) and fy <= float(grid.shape[1] - 1):
+        i = wp.min(int(wp.floor(fx)), grid.shape[0] - 2)
+        j = wp.min(int(wp.floor(fy)), grid.shape[1] - 2)
+        tx, ty = fx - float(i), fy - float(j)
+        value = ((1.0 - tx) * (1.0 - ty) * grid[i, j] + tx * (1.0 - ty) * grid[i + 1, j]
+                 + (1.0 - tx) * ty * grid[i, j + 1] + tx * ty * grid[i + 1, j + 1])
     return value
+
+
+@wp.func
+def body_clearance(grid: wp.array2d(dtype=float), origin: wp.vec2, cell: float, p: wp.vec3, heading: float,
+                   length: float, width: float):
+    """Smallest wall distance over samples of the chassis outline.
+
+    Samples are at most OUTLINE_SPACING apart, so the outline between them is clear
+    when every sample clears half of it.
+    """
+    c, s = wp.cos(heading), wp.sin(heading)
+    nx = int(wp.ceil(length / OUTLINE_SPACING))
+    ny = int(wp.ceil(width / OUTLINE_SPACING))
+    best = float(1.0e10)
+    for k in range(2 * (nx + ny)):
+        o = outline_point(k, nx, ny, length, width)
+        q = wp.vec3(p[0] + c * o[0] - s * o[1], p[1] + s * o[0] + c * o[1], p[2])
+        best = wp.min(best, map_clearance(grid, origin, cell, q))
+    return best
+
+
+@wp.func
+def swept_contact(grid: wp.array2d(dtype=float), origin: wp.vec2, cell: float, a: wp.vec3, heading_a: float,
+                  b: wp.vec3, heading_b: float, length: float, width: float):
+    """Does moving from a to b bring the body onto a wall? Moving away from one is allowed."""
+    travel = wp.length(wp.vec2(b[0] - a[0], b[1] - a[1]))
+    # One step at any racing speed; more only so that a huge jump cannot pass through a thin wall.
+    steps = wp.clamp(int(wp.ceil(travel / OUTLINE_SPACING)), 1, 256)
+    turn = wp.atan2(wp.sin(heading_b - heading_a), wp.cos(heading_b - heading_a))
+    pad = .5 * OUTLINE_SPACING + .5 * travel / float(steps)
+    before = body_clearance(grid, origin, cell, a, heading_a, length, width)
+    hit = int(0)
+    for k in range(1, steps + 1):
+        t = float(k) / float(steps)
+        after = body_clearance(grid, origin, cell, a + (b - a) * t, heading_a + turn * t, length, width)
+        # The tolerance keeps rounding noise from passing for a move away from the wall.
+        if after <= pad and after <= before + AWAY_TOLERANCE:
+            hit = 1
+        before = after
+    return hit
 
 
 @wp.kernel
@@ -33,19 +79,18 @@ def integrate_map(poses: wp.array(dtype=wp.transform), motion: wp.array(dtype=wp
     count = int(0)
     radius = .5 * wp.sqrt(params.length * params.length + params.width * params.width)
     for _ in range(substeps):
+        heading = state[3]
         next_pose, state, control, velocity = bicycle_step(pose, state, command, control, params)
         a, b = wp.transform_get_translation(pose), wp.transform_get_translation(next_pose)
         hit = 0
         if wp.isfinite(b[0]) and wp.isfinite(b[1]):
-            # Endpoint lower bounds plus half the displacement cover the entire
-            # swept collision circle, even across a thin wall in one substep.
-            clearance = wp.min(map_clearance(grid, origin, cell, a), map_clearance(grid, origin, cell, b))
-            if clearance <= radius + .5 * wp.length(b - a):
-                hit = 1
+            # Far from every wall nothing can touch, so only walk the outline near one.
+            reach = radius + wp.length(wp.vec2(b[0] - a[0], b[1] - a[1])) + OUTLINE_SPACING + cell
+            if map_clearance(grid, origin, cell, a) <= reach:
+                hit = swept_contact(grid, origin, cell, a, heading, b, state[3], params.length, params.width)
+            if hit == 1:
                 next_pose = pose
-                q = wp.transform_get_rotation(pose)
-                forward = wp.quat_rotate(q, wp.vec3(1.0, 0.0, 0.0))
-                state = wp.vec4(0.0, 0.0, 0.0, wp.atan2(forward[1], forward[0]))
+                state = wp.vec4(0.0, 0.0, 0.0, heading)
                 velocity = wp.spatial_vector()
         pose = next_pose
         count += hit

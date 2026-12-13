@@ -6,7 +6,7 @@ from PIL import Image
 import pytest
 import warp as wp
 
-from warptracer.maps import load_map, restore_track, track_state, main as inspect_map
+from warptracer.maps import MapTrack, load_map, restore_track, track_state, main as inspect_map
 from warptracer.scene import Vehicle
 
 DEVICES = ["cpu", pytest.param("cuda:0", marks=pytest.mark.skipif(
@@ -112,17 +112,20 @@ def test_explicit_csv_route_for_room_and_occupied_border(png_map):
     config.write_text(json.dumps(settings))
     track = load_map(config)
     assert track.validate_vehicle(Vehicle()) > .8
-    free[0, 70] = True
+    free[0, 70] = True  # a white pixel on the image edge: load_map repairs it, a MapTrack refuses it
     Image.fromarray(np.flipud(free.T).astype(np.uint8)*255).save(config.with_suffix(".png"))
     with pytest.raises(ValueError, match="border"):
-        load_map(config)
+        MapTrack(free, track.resolution, track.origin, track.route)
+    repaired = load_map(config)
+    assert any("edge" in note for note in repaired.notes)
+    np.testing.assert_array_equal(repaired.route, track.route)
 
 
-def test_conservative_clearance_covers_the_entire_occupied_pixel(png_map):
+def test_clearance_is_the_distance_to_the_wall(png_map):
     track = load_map(png_map[0])
     # First free column starts at -2.5 m; exact vertical wall distance here is .5.
     p = np.array([[-2., 7.]])
-    assert 0 < track.clearance_at(p)[0] <= .5
+    assert track.clearance_at(p)[0] == pytest.approx(.5, abs=.003)
     assert track.clearance_at(np.array([[-4., 7.]]))[0] < 0
 
 
@@ -149,9 +152,9 @@ def test_map_footprint_collision_and_fused_substep_parity(png_map, device):
     a._integrate(4)
     for _ in range(4): b._integrate(1)
     np.testing.assert_allclose(a.state.body_q.numpy(), b.state.body_q.numpy(), atol=1e-7)
-    # Center remains in a white pixel, but the full car's collision circle hits.
-    a.state.body_q.assign(np.array([[-2.3, 7, .1, 0, 0, 0, 1]], np.float32))
-    a.lean_motion.assign(np.array([[1., 0, 0, 0]], np.float32))
+    # Center remains in a white pixel, but the car's nose (facing -X) reaches the wall.
+    a.state.body_q.assign(np.array([[-2.23, 7, .1, 0, 0, 1, 0]], np.float32))
+    a.lean_motion.assign(np.array([[1., 0, 0, np.pi]], np.float32))
     a._integrate(4)
     assert a.wall_contact_substeps.numpy()[0] > 0
     assert a.lean_motion.numpy()[0, 0] == 0
@@ -319,3 +322,16 @@ def test_demo_map_option_records_png_track(tmp_path):
     assert (tmp_path / "out/ring.npz").exists() and "lap_progress" in metadata
     with pytest.raises(SystemExit):
         main(["demo", "--map", str(tmp_path / "missing.json")])
+
+
+def test_disparity_drives_a_lane_narrower_than_the_old_collision_circle_allowed(tmp_path):
+    # A 0.84 m lane: padding by the 0.29 m circle plus the margin left no side the car accepted.
+    from warptracer.execution import TransitionRunner
+    from warptracer.lidar import LidarConfig
+    from warptracer.simulation import Simulation
+    track = load_map(_ring_map(tmp_path, half_width=.42))
+    sim = Simulation(track=track, device="cpu", lidar=LidarConfig(frequency=60))
+    runner = TransitionRunner(sim, controller="disparity", integrator="fused", substeps=sim.lidar_stride)
+    trajectory = sim.run(20.0, 30, runner=runner)
+    assert trajectory.metadata["wall_contact_substeps"] == 0
+    assert track.route_progress(trajectory.poses) > .5

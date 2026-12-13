@@ -13,7 +13,7 @@ import warp as wp
 from .ppo import CHECKPOINT_VERSION, PPO, PPOConfig, ActorCritic
 from .rl_env import RacingEnv, EpisodeConfig
 from .layers import figure_eight_bridge
-from .maps import load_map, restore_track, track_state
+from .maps import MapTrack, load_map, restore_track, save_preview, track_state
 
 
 PRESETS = {
@@ -115,8 +115,9 @@ def main(argv=None):
     parser.add_argument("--seed", type=int, default=0)
     parser.add_argument("--output", type=Path, default=Path("outputs/ppo"))
     parser.add_argument("--resume", type=Path)
-    parser.add_argument("--map", type=Path, help="PNG map JSON, PNG with a same-stem JSON sidecar, or a layered "
-                        "Cartographer map's <prefix>_layers.json; default: the bridge figure eight (docs/layers.md)")
+    parser.add_argument("--map", type=Path, help="Map image (PNG, PGM, JPEG, BMP) with a .yaml or .json beside "
+                        "it, either of those, or a layered Cartographer map's <prefix>_layers.json; "
+                        "default: the bridge figure eight (docs/layers.md)")
     parser.add_argument("--wandb", action=argparse.BooleanOptionalAction, default=None,
                         help="Log training to Weights & Biases (default: ask at a terminal, otherwise no)")
     args = parser.parse_args(argv)
@@ -151,13 +152,15 @@ def main(argv=None):
             parser.error("Resume uses the saved track; --map must match that checkpoint")
     except (ValueError, OSError, KeyError) as error:
         parser.error(str(error))
+    if args.map and isinstance(chosen_track, MapTrack):
+        save_preview(chosen_track, args.output / "map.png")
     env = RacingEnv(episode, device=device, track=track)
     trainer = PPO(env, config)
     if state:
         trainer.load_state_dict(state)
     args.output.mkdir(parents=True, exist_ok=True)
     checkpoint = args.output / "checkpoint.pt"
-    settings = {"preset": args.preset, "device": device, "episode": asdict(episode), "ppo": asdict(config),
+    settings = {"preset": args.preset, "device": device, "episode": asdict(env.config), "ppo": asdict(config),
                 "map": track.name,
                 "map_source": str(args.map) if args.map else None,
                 "additional_updates": updates, "starting_iteration": trainer.iteration,

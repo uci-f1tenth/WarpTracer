@@ -1,7 +1,9 @@
-"""PNG occupancy maps, closed routes and portable checkpoint geometry.
+"""Occupancy-image maps, closed routes and portable checkpoint geometry.
 
 Images are top-left row/column; runtime arrays are XY with Y pointing up.
 Only preprocessing uses Pillow/scikit-image. Physics and scans share one map.
+A map that imports as drawn is used unchanged; one that cannot is repaired
+(see map_repair.py), and the track's notes say what was changed.
 """
 from collections import deque
 from dataclasses import asdict
@@ -10,9 +12,13 @@ from pathlib import Path
 
 import numpy as np
 from PIL import Image, ImageDraw
-from scipy.ndimage import convolve, distance_transform_edt, gaussian_filter1d, label
+from scipy.ndimage import convolve, gaussian_filter1d, label, map_coordinates
 from scipy.spatial import cKDTree
 from skimage.morphology import skeletonize
+
+from .map_repair import lap_route, repair
+from .scene import Vehicle
+from .walls import trace_walls, wall_distance
 
 
 _ROUTE_ERROR = ("Cannot infer one closed route from this PNG. Use a single closed track, "
@@ -21,6 +27,12 @@ _ROUTE_ERROR = ("Cannot infer one closed route from this PNG. Use a single close
 # even on a clean track); below this fraction, treat it as a genuinely
 # ambiguous/branching layout rather than route noise.
 _MIN_LOOP_COVERAGE = 0.9
+# The collision check's pad (half its 5 cm outline spacing) plus 2 cm to spawn in.
+MIN_BODY_GAP = .045
+IMAGE_SUFFIXES = (".png", ".pgm", ".jpg", ".jpeg", ".bmp")
+MAX_CELLS = 25_000_000
+# Larger images are cropped to their road before anything else.
+_AS_DRAWN_CELLS = 4_000_000
 
 
 def _prune_skeleton_spurs(skeleton):
@@ -138,12 +150,15 @@ def _resample(points, spacing=.1):
 class MapTrack:
     """Flat occupancy track; occupied/unknown cells become finite-height walls.
 
-    Collision uses a conservative circle enclosing the entire box chassis.
-    One image pixel is one grid sample. LiDAR and replay use a wall mesh traced
-    around the occupied pixels.
+    One image pixel is one grid sample. Walls are smooth lines between free and
+    occupied pixels (see walls.py): LiDAR and replay draw them as a mesh, and
+    collision tests the chassis outline against the distance to them.
     """
     elevation = 0.0
     frequency = 0.0
+    notes = ()      # what load_map changed to import the image
+    image = None    # the file load_map read
+    repaired = False
 
     def __init__(self, free, resolution, origin, route, *, wall_height=1., name="map"):
         self.free = np.array(free, dtype=bool, copy=True)
@@ -151,11 +166,11 @@ class MapTrack:
         self.origin = tuple(float(x) for x in origin)
         self.barrier_height = float(wall_height)
         self.name = str(name)
-        if (self.free.ndim != 2 or min(self.free.shape) < 8 or self.free.size > 4_000_000
+        if (self.free.ndim != 2 or min(self.free.shape) < 8 or self.free.size > MAX_CELLS
                 or not self.free.any() or not np.isfinite(self.resolution) or self.resolution <= 0
                 or len(self.origin) != 2 or not np.isfinite(self.origin).all()
                 or not np.isfinite(self.barrier_height) or self.barrier_height <= 0):
-            raise ValueError("Map requires free space, 8x8 to four million samples, positive resolution/wall height and finite XY origin")
+            raise ValueError("Map requires free space, 8x8 to 25 million samples, positive resolution/wall height and finite XY origin")
         if any((self.free[0].any(), self.free[-1].any(), self.free[:, 0].any(), self.free[:, -1].any())):
             raise ValueError("Map must have an occupied/unknown border; free space cannot touch the PNG edge")
         self.length, self.width = np.array(self.free.shape) * self.resolution
@@ -168,34 +183,44 @@ class MapTrack:
             raise ValueError("Map route must be densely sampled (segments <= 0.15 m)")
         self.arc = np.r_[0, np.cumsum(self.segment_lengths[:-1])].astype(np.float32)
         self.route_length = float(self.segment_lengths.sum())
-        # EDT measures center-to-center. Subtract a cell half-diagonal to bound
-        # distance to the entire occupied pixel. Runtime also subtracts the
-        # distance to the queried sample, preserving a conservative lower bound.
-        self.clearance = (distance_transform_edt(self.free) * self.resolution
-                          - self.resolution / np.sqrt(2)).astype(np.float32)
+        self.walls = trace_walls(self.free, self.resolution, self.origin)
+        # Signed distance to the walls at every pixel centre: positive on the road.
+        self.clearance = wall_distance(self.free, self.walls, self.resolution, self.origin)
         for array in (self.free, self.route, self.arc, self.segment_lengths, self.clearance):
             array.flags.writeable = False
 
     def clearance_at(self, points):
-        p = np.asarray(points)
-        grid = (p - self.origin) / self.resolution - .5
-        ij = np.floor(grid + .5).astype(int)
-        inside = ((ij >= 0) & (ij < self.free.shape)).all(axis=-1)
-        clipped = np.clip(ij, 0, np.array(self.free.shape) - 1)
-        values = self.clearance[clipped[..., 0], clipped[..., 1]]
-        return np.where(inside, values - np.linalg.norm((grid - ij) * self.resolution, axis=-1), -1.)
+        """Distance to the nearest wall at XY points, bilinear like the kernel; -1 off the map."""
+        grid = (np.asarray(points) - self.origin) / self.resolution - .5
+        upper = np.array(self.free.shape) - 1
+        inside = ((grid >= 0) & (grid <= upper)).all(axis=-1)
+        at = np.clip(grid, 0, upper).reshape(-1, 2).T
+        values = map_coordinates(self.clearance, at, order=1).reshape(grid.shape[:-1])
+        return np.where(inside, values, -1.)
 
     def validate_vehicle(self, vehicle):
-        radius = np.hypot(vehicle.length, vehicle.width) / 2
-        # Check densely between route points, including the closing segment.
-        points = np.concatenate([self.route + f * (np.roll(self.route, -1, axis=0) - self.route)
-                                 for f in np.linspace(0, 1, 5, endpoint=False)])
-        minimum = float(self.clearance_at(points).min())
-        if minimum <= radius + .02:
-            raise ValueError(f"Route clearance {minimum:.3f} m is too small for the car's "
-                             f"{radius:.3f} m collision radius plus 0.02 m spawn margin. "
+        """The car's body must fit at every spawn (a route sample, heading +-0.1 rad) and between them.
+
+        Returns the smallest wall distance along the route.
+        """
+        ahead = np.roll(self.route, -1, axis=0) - self.route
+        centred = ahead + np.roll(ahead, 1, axis=0)
+        points = np.concatenate((self.route, self.route + .5 * ahead))
+        heading = np.concatenate((np.arctan2(centred[:, 1], centred[:, 0]), np.arctan2(ahead[:, 1], ahead[:, 0])))
+        # Samples over the whole body: a post inside the outline must count too.
+        u, v = np.meshgrid(np.linspace(-.5, .5, int(np.ceil(vehicle.length / .05)) + 1) * vehicle.length,
+                           np.linspace(-.5, .5, int(np.ceil(vehicle.width / .05)) + 1) * vehicle.width)
+        u, v = u.ravel(), v.ravel()
+        worst = np.inf
+        for turn in (-.1, 0., .1):
+            c, s = np.cos(heading + turn)[:, None], np.sin(heading + turn)[:, None]
+            body = points[:, None, :] + np.stack((c * u - s * v, s * u + c * v), axis=-1)
+            worst = min(worst, float(self.clearance_at(body).min()))
+        if worst <= MIN_BODY_GAP:
+            raise ValueError(f"Route clearance is too small: the {vehicle.length:.2f} x {vehicle.width:.2f} m car "
+                             f"comes within {100 * worst:.1f} cm of a wall (it needs {100 * MIN_BODY_GAP:.1f} cm). "
                              "Check meters per pixel, clean the PNG, or supply a safer centerline")
-        return minimum
+        return float(self.clearance_at(self.route).min())
 
     def route_progress(self, poses):
         """Net laps along the route, from the nearest route sample to each recorded XY."""
@@ -213,26 +238,20 @@ class MapTrack:
         return poses
 
     def mesh_parts(self):
-        """Road plane and vertical walls along the boundary between free and occupied pixels."""
-        from skimage.measure import find_contours
-        # Two empty samples around the map close every contour.
-        walls = np.pad(~self.free, 2)
-        # Signed distance between sample centers: its zero contour runs halfway between
-        # a free and an occupied sample.
-        sdf = np.where(walls, .5 - distance_transform_edt(walls), distance_transform_edt(~walls) - .5)
-        origin = np.array(self.origin) - 1.5 * self.resolution
-        vertices, faces = [], []
-        for contour in find_contours(sdf, 0):
-            points = origin + contour * self.resolution
-            for a, b in zip(points[:-1], points[1:]):
-                offset = len(vertices)
-                vertices.extend([[*a, 0], [*b, 0], [*b, self.barrier_height], [*a, self.barrier_height]])
-                faces.extend([[offset, offset+1, offset+2], [offset, offset+2, offset+3]])
+        """Road plane and vertical walls along the smoothed wall lines (see walls.py)."""
+        a = np.concatenate([wall[:-1] for wall in self.walls])
+        b = np.concatenate([wall[1:] for wall in self.walls])
+        keep = np.linalg.norm(b - a, axis=1) > 1e-6
+        a, b = a[keep], b[keep]
+        low, high = np.zeros((len(a), 1)), np.full((len(a), 1), self.barrier_height)
+        vertices = np.stack((np.hstack((a, low)), np.hstack((b, low)),
+                             np.hstack((b, high)), np.hstack((a, high))), axis=1).reshape(-1, 3)
+        faces = 4 * np.arange(len(a))[:, None, None] + np.array([[0, 1, 2], [0, 2, 3]])
         x, y = self.origin
         road = np.array([[x, y, 0], [x+self.length, y, 0],
                          [x+self.length, y+self.width, 0], [x, y+self.width, 0]], np.float32)
         return {"road": (road, np.array([[0, 1, 2], [0, 2, 3]], np.int32)),
-                "walls": (np.array(vertices, np.float32), np.array(faces, np.int32))}
+                "walls": (vertices.astype(np.float32), faces.reshape(-1, 3).astype(np.int32))}
 
     def mesh(self):
         """LiDAR geometry: the replay parts as one mesh."""
@@ -253,16 +272,90 @@ class MapTrack:
                    state["route"], wall_height=state["wall_height"], name=state["name"])
 
 
+def _read_ros_yaml(path):
+    """A ROS map_server description as map settings, and notes on anything in it left unused.
+
+    Its free/occupied thresholds are not used: only clearly white pixels are road, so that
+    unknown grey is always a wall.
+    """
+    settings = {}
+    for line in path.read_text().splitlines():
+        key, _, value = line.split("#", 1)[0].partition(":")
+        if value.strip():
+            settings[key.strip()] = value.strip().strip("'\"")
+    if "image" not in settings or "resolution" not in settings:
+        raise ValueError(f"{path.name} is not a ROS map description: it needs image and resolution")
+    origin = [float(v) for v in settings.get("origin", "[0, 0, 0]").strip("[]").split(",")]
+    config = {"image": settings["image"], "resolution": float(settings["resolution"]), "origin": origin[:2],
+              "negate": settings.get("negate", "0").lower() in ("1", "true")}
+    turned = len(origin) > 2 and origin[2] != 0
+    return config, ["the origin's yaw is not applied (it affects world coordinates only)"] if turned else []
+
+
+def _find_settings(path):
+    """(settings, their folder, map name, notes) for a JSON, ROS YAML or bare image path."""
+    if path.suffix.lower() in IMAGE_SUFFIXES:
+        beside = [p for p in map(path.with_suffix, (".json", ".yaml", ".yml")) if p.exists()]
+        if not beside:
+            if not path.exists():
+                raise FileNotFoundError(f"No such map: {path}")
+            raise ValueError(f"No scale for {path.name}: put {path.stem}.yaml beside it, or run "
+                             f"`warptracer map {path} --resolution <meters per pixel>`")
+        path = beside[0]
+    if path.suffix.lower() in (".yaml", ".yml"):
+        config, notes = _read_ros_yaml(path)
+    else:
+        config, notes = json.loads(path.read_text()), []
+    return config, path.parent, path.stem, notes
+
+
+def _read_free(path, negate, threshold):
+    """The image's road as an [x, y] grid, whether its format blurs pixels, and notes."""
+    with Image.open(path) as image:
+        if image.format not in ("PNG", "PPM", "JPEG", "BMP") or min(image.size) < 8:
+            raise ValueError("Map image must be a PNG, PGM, JPEG or BMP of at least 8x8 pixels")
+        lossy, notes = image.format == "JPEG", []
+        if image.mode.startswith("I") and np.asarray(image).max() > 255:
+            image = Image.fromarray((np.asarray(image) >> 8).astype(np.uint8))
+            notes.append("16-bit image scaled to 8 bits (WarpTracer once clipped these, reading grey as road)")
+        rgba = np.array(image.convert("RGBA"))
+    intensity = np.asarray(Image.fromarray(rgba).convert("L"), dtype=float) / 255
+    if negate:
+        intensity = 1 - intensity
+    return np.flipud((intensity >= threshold) & (rgba[:, :, 3] == 255)).T.copy(), lossy, notes
+
+
+def _build(free, config, origin, folder, name, find_route):
+    """A MapTrack from a road grid, with the settings' centerline or one from find_route."""
+    resolution = config["resolution"]
+    if config.get("centerline"):
+        route = np.loadtxt(folder / config["centerline"], delimiter=",")
+    else:
+        route = origin + (find_route(free) + .5) * resolution
+        area = np.sum(route[:, 0] * np.roll(route[:, 1], -1) - route[:, 1] * np.roll(route[:, 0], -1))
+        if area < 0:  # default counterclockwise; supplied CSV keeps its order
+            route = route[::-1]
+    route = _resample(route)
+    if config.get("reverse", False):
+        route = route[::-1].copy()
+    track = MapTrack(free, resolution, origin, route, wall_height=config.get("wall_height", 1.), name=name)
+    if not config.get("centerline"):
+        track.validate_vehicle(Vehicle())
+    return track
+
+
 def load_map(path):
-    """Load a JSON map description, a PNG with a same-stem JSON sidecar, or a layered
-    Cartographer map's <prefix>_layers.json (see scan_layers)."""
+    """Load an occupancy image map, or a layered Cartographer map's <prefix>_layers.json.
+
+    Takes a JSON map description, a ROS map_server YAML, or a PNG/PGM/JPEG/BMP with
+    either beside it under the same name. A map that cannot be imported as drawn is
+    repaired; the returned track's notes say how.
+    """
     path = Path(path)
     if path.name.endswith("_layers.json"):
         from .scan_layers import load_layered_map
         return load_layered_map(path)
-    if path.suffix.lower() == ".png":
-        path = path.with_suffix(".json")
-    config = json.loads(path.read_text())
+    config, folder, name, notes = _find_settings(path)
     if not isinstance(config, dict):
         raise ValueError("Map JSON must be an object with image and resolution")
     allowed = {"image", "resolution", "origin", "free_threshold", "negate", "wall_height", "centerline", "reverse"}
@@ -280,28 +373,41 @@ def load_map(path):
     for key in ("image", "centerline"):
         if key in config and not isinstance(config[key], str):
             raise ValueError(f"{key} must be a relative file path string")
-    with Image.open(path.parent / config["image"]) as image:
-        if image.format != "PNG" or min(image.size) < 8 or image.width * image.height > 4_000_000:
-            raise ValueError("Map image must be a PNG, 8x8 to four million pixels")
-        rgba = np.array(image.convert("RGBA"))
-    intensity = np.asarray(Image.fromarray(rgba).convert("L"), dtype=float) / 255
-    if config.get("negate", False):
-        intensity = 1 - intensity
-    free = np.flipud((intensity >= threshold) & (rgba[:, :, 3] == 255)).T.copy()
     origin = np.asarray(config.get("origin", [0., 0.]), dtype=float)
     if origin.shape != (2,) or not np.isfinite(origin).all():
         raise ValueError("origin must be finite [x, y] for the bottom-left pixel corner")
-    if config.get("centerline"):
-        route = np.loadtxt(path.parent / config["centerline"], delimiter=",")
-    else:
-        route = origin + (_automatic_route(free) + .5) * resolution
-        area = np.sum(route[:, 0] * np.roll(route[:, 1], -1) - route[:, 1] * np.roll(route[:, 0], -1))
-        if area < 0:  # default counterclockwise; supplied CSV keeps its order
-            route = route[::-1]
-    route = _resample(route)
-    if config.get("reverse", False):
-        route = route[::-1].copy()
-    return MapTrack(free, resolution, origin, route, wall_height=config.get("wall_height", 1.), name=path.stem)
+    image = folder / config["image"]
+    free, lossy, read_notes = _read_free(image, config.get("negate", False), threshold)
+    notes = [*notes, *read_notes]
+
+    problem = None
+    if not lossy and free.size <= _AS_DRAWN_CELLS:
+        try:
+            track = _build(free, config, origin, folder, name, _automatic_route)
+            track.notes, track.image = notes, image
+            return track
+        except ValueError as error:
+            problem = error
+    try:
+        through = None
+        if config.get("centerline"):
+            line = np.loadtxt(folder / config["centerline"], delimiter=",", ndmin=2)
+            through = np.floor((line - origin) / resolution).astype(int)
+            through = through[((through >= 0) & (through < free.shape)).all(axis=1)]
+        cleaned, offset, changes = repair(free, resolution, through)
+        track = _build(cleaned, config, origin + offset * resolution, folder, name,
+                       lambda grid: lap_route(grid, resolution))
+    except ValueError as error:
+        if problem is None:
+            raise
+        raise ValueError(f"{problem}. Repairing the map did not help: {error}") from error
+    why = (f"could not be used as drawn: {str(problem).split('. ')[0]}" if problem else
+           "a JPEG blurs pixels, so it was cleaned" if lossy else "over four million pixels, so it was cropped")
+    track.notes = [*notes, why, *changes]
+    if not config.get("centerline"):
+        track.notes.append("found a lap line midway between the walls")
+    track.image, track.repaired = image, True
+    return track
 
 
 def track_state(track):
@@ -317,17 +423,78 @@ def restore_track(state):
     raise ValueError("Unsupported track; the oval track was removed (retrain on the bridge or a map)")
 
 
+def preview_image(track):
+    """What will be driven: the road, the lap line (green) and its starting direction (orange).
+
+    For a repaired map the original image is shown to its left.
+    """
+    preview = Image.fromarray(np.flipud(track.free.T).astype(np.uint8) * 190).convert("RGB")
+    draw = ImageDraw.Draw(preview)
+    points = (track.route - track.origin) / track.resolution - .5
+    points[:, 1] = preview.height - 1 - points[:, 1]
+    thick = max(2, max(preview.size) // 500)
+    draw.line([tuple(p) for p in np.vstack((points, points[0]))], fill=(40, 220, 110), width=thick)
+    p, q = points[0], points[min(8, len(points)-1)]
+    draw.line([tuple(p), tuple(q)], fill=(255, 110, 50), width=2 * thick)
+    direction = q - p
+    direction /= np.linalg.norm(direction)
+    left = np.array([-direction[1], direction[0]])
+    head = 3.5 * thick
+    draw.polygon([tuple(q), tuple(q - head*direction + .6*head*left), tuple(q - head*direction - .6*head*left)],
+                 fill=(255, 110, 50))
+    if not track.repaired:
+        return preview
+    with Image.open(track.image) as image:
+        before = image.convert("RGB")
+    before.thumbnail((preview.width * 2, preview.height), Image.LANCZOS)
+    gap = 4 * thick
+    both = Image.new("RGB", (before.width + gap + preview.width, preview.height), (70, 70, 80))
+    ImageDraw.Draw(both).rectangle((before.width, 0, before.width + gap - 1, preview.height), fill=(255, 140, 0))
+    both.paste(before, (0, (preview.height - before.height) // 2))
+    both.paste(preview, (before.width + gap, 0))
+    return both
+
+
+def save_preview(track, path):
+    """Say what was changed to import the map, and save a picture of what will be driven."""
+    for note in track.notes:
+        print(f"Map {track.name}: {note}", flush=True)
+    path = Path(path)
+    if track.image is not None and path.resolve() == track.image.resolve():
+        print(f"No preview saved: {path} is the map image itself", flush=True)
+        return
+    path.parent.mkdir(parents=True, exist_ok=True)
+    preview_image(track).save(path)
+    print(f"Map preview: {path}", flush=True)
+
+
+def export_map(track, stem):
+    """Write a track as a plain map (PNG, JSON, centerline CSV) that can be edited and reused."""
+    stem = Path(stem)
+    stem.parent.mkdir(parents=True, exist_ok=True)
+    image, line, config = (stem.parent / f"{stem.name}{suffix}" for suffix in (".png", ".csv", ".json"))
+    Image.fromarray(np.flipud(track.free.T).astype(np.uint8) * 255).save(image)
+    np.savetxt(line, track.route, delimiter=",")
+    config.write_text(json.dumps({"image": image.name, "resolution": track.resolution,
+                                  "origin": list(track.origin), "wall_height": track.barrier_height,
+                                  "centerline": line.name}, indent=2) + "\n")
+    return config
+
+
 def main(argv=None):
     import argparse
-    from .scene import Vehicle
-    parser = argparse.ArgumentParser(description="Validate a PNG track and preview its route")
-    parser.add_argument("map", type=Path, help="Map JSON or PNG with a JSON sidecar")
-    parser.add_argument("--resolution", type=float, help="Create a new PNG sidecar with this meters-per-pixel scale")
+    parser = argparse.ArgumentParser(description="Check a map, repairing it if needed, and preview its route")
+    parser.add_argument("map", type=Path, help="Map image (PNG, PGM, JPEG, BMP), its JSON or its ROS YAML")
+    parser.add_argument("--resolution", type=float, help="Create a new JSON sidecar with this meters-per-pixel scale")
     parser.add_argument("--output", type=Path, help="Preview PNG; defaults to outputs/maps/<name>.png")
     args = parser.parse_args(argv)
     if args.resolution is not None:
-        if args.map.suffix.lower() != ".png" or not np.isfinite(args.resolution) or args.resolution <= 0:
-            parser.error("--resolution requires a PNG and a positive meters-per-pixel value")
+        if (args.map.suffix.lower() not in IMAGE_SUFFIXES or not np.isfinite(args.resolution)
+                or args.resolution <= 0):
+            parser.error("--resolution requires a map image and a positive meters-per-pixel value")
+        described = [p for p in map(args.map.with_suffix, (".yaml", ".yml")) if p.exists()]
+        if described:
+            parser.error(f"{described[0]} already gives the scale; edit it instead")
         sidecar = args.map.with_suffix(".json")
         if sidecar.exists():
             parser.error(f"{sidecar} already exists; edit its resolution instead")
@@ -340,21 +507,12 @@ def main(argv=None):
         minimum = track.validate_vehicle(Vehicle())
     except (ValueError, OSError, KeyError) as error:
         parser.error(str(error))
-    preview = Image.fromarray(np.flipud(track.free.T).astype(np.uint8) * 190).convert("RGB")
-    draw = ImageDraw.Draw(preview)
-    points = (track.route - track.origin) / track.resolution - .5
-    points[:, 1] = preview.height - 1 - points[:, 1]
-    draw.line([tuple(p) for p in np.vstack((points, points[0]))], fill=(40, 220, 110), width=2)
-    p, q = points[0], points[min(8, len(points)-1)]
-    draw.line([tuple(p), tuple(q)], fill=(255, 110, 50), width=4)
-    direction = q - p
-    direction /= np.linalg.norm(direction)
-    left = np.array([-direction[1], direction[0]])
-    draw.polygon([tuple(q), tuple(q - 7*direction + 4*left), tuple(q - 7*direction - 4*left)],
-                 fill=(255, 110, 50))
     output = args.output or Path("outputs/maps") / f"{track.name}.png"
-    output.parent.mkdir(parents=True, exist_ok=True)
-    preview.save(output)
     print(f"Map {track.name}: {track.length:.2f} x {track.width:.2f} m; "
-          f"route {track.route_length:.2f} m; minimum conservative clearance {minimum:.3f} m")
-    print(f"Route preview: {output}")
+          f"route {track.route_length:.2f} m; minimum clearance {minimum:.3f} m")
+    save_preview(track, output)
+    if track.repaired:
+        stem = output.parent / "repaired" / track.name
+        if stem.with_name(f"{stem.name}.png").resolve() != track.image.resolve():
+            copy = export_map(track, stem)
+            print(f"Repaired copy (edit it if needed, then pass it to --map): {copy}")

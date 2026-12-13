@@ -133,7 +133,7 @@ inspected between updates.
 | Observation 112–113 | Surface grade along/across the chassis, from its tilt, normalized to 20%; zero on flat maps |
 | Observation 114–115 | Steering setpoint / 0.418 rad and speed setpoint / 6 m/s |
 | Reward | 2 × signed route arc progress in meters (about 92 per lap of the bridge), minus 0.01 per simulated second |
-| Wall margin | Within 0.2 m of a wall, minus 0.2 × ((0.2 − distance) / 0.2)² per transition: about a quarter of a transition's progress at 10 cm, a full one's at contact. Distance is measured as the track's collision check does (chassis outline on layered tracks, enclosing circle on PNG maps) |
+| Wall margin | Within the margin of a wall, minus 0.2 × ((margin − distance) / margin)² per transition, so a full transition's progress at contact. The margin is 0.2 m on layered tracks and 0.36 m on image maps (where it started while those collided as a circle: at 0.2 m, 4 of 5 seeds never got round IV_26's hairpin, at 0.36 m all 5 did). Distance is measured from the chassis outline, as the collision check does |
 | Collision/nonfinite/stall | Terminal, reward -50 (with the future reward it ends, about 5.7 s of driving on the bridge); stall means speed ≤0.05 m/s for 600 transitions |
 | Completed forward lap | Additional reward +5, once per lap; the episode continues |
 | Episode time limit | Truncated after 3,600 transitions; retains the pre-reset critic bootstrap |
@@ -199,7 +199,8 @@ reverse driving, multi-car interactions and calibrated tire dynamics remain futu
 work. Checkpoints trained before the car's measured acceleration, braking and grip
 (December 2026; 2 m/s², 4 m/s² and friction 0.6 before) learned different dynamics
 and should be retrained. Slope gravity applies during training, so checkpoints from before it was
-added were trained on different dynamics and should be retrained. The environment is a Torch vector interface, not a Gymnasium adapter.
+added were trained on different dynamics and should be retrained. Image maps moved from a collision circle to the
+chassis outline in December 2026, so policies trained on one before that should be retrained too. The environment is a Torch vector interface, not a Gymnasium adapter.
 CPU correctness/learning checks do not establish native GPU performance or
 convergence across seeds. Inspect the learned replay and lap rate before increasing
 the training budget or interpreting throughput as racing quality.

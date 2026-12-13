@@ -4,7 +4,7 @@ Public tensors borrow stable Warp buffers. Copy observations/rewards/flags if
 retaining them across step(). CUDA work follows the current PyTorch stream.
 """
 from contextlib import contextmanager
-from dataclasses import dataclass, asdict
+from dataclasses import dataclass, asdict, replace
 
 import numpy as np
 import torch
@@ -14,12 +14,15 @@ from .lidar import LidarConfig
 from .simulation import Simulation
 from .maps import track_state
 from .layers import LayeredTrack, figure_eight_bridge
-from .map_kernels import route_projection
-from .layer_kernels import box_clearance, layer_clearance
+from .map_kernels import OUTLINE_SPACING, body_clearance, route_projection
+from .layer_kernels import box_clearance
 
 wp.set_module_options({"enable_backward": False})
 
-OUTLINE_SPACING = .05  # m between chassis outline samples, as integrate_layers checks collisions
+WALL_MARGIN = .2  # m from the car's outline
+# Image maps warn from where they did while they collided as a circle of 0.29 m radius.
+# Warning only from 0.2 m, 4 of 5 training seeds never got round IV_26's hairpin.
+IMAGE_MAP_WALL_MARGIN = .36
 
 
 @dataclass(frozen=True)
@@ -45,8 +48,8 @@ class EpisodeConfig:
     lap_bonus: float = 5.0
     time_penalty: float = .01  # per simulated second
     # Each step closer than wall_margin m to a wall costs wall_penalty * (overlap / margin)^2,
-    # as in warporacer: about a quarter of a step's progress at 10 cm, a full step's at contact.
-    wall_margin: float = .2
+    # as in warporacer. None is the track's default: WALL_MARGIN, or IMAGE_MAP_WALL_MARGIN.
+    wall_margin: float | None = None
     wall_penalty: float = .2
 
     def __post_init__(self):
@@ -61,7 +64,8 @@ class EpisodeConfig:
             raise ValueError("Episode scales must be finite and positive; speed/time penalty may be zero")
         if self.start_speed > self.max_speed:
             raise ValueError("start_speed must not exceed max_speed")
-        if not np.isfinite([self.wall_margin, self.wall_penalty]).all() or self.wall_margin <= 0                 or self.wall_penalty < 0:
+        margin = WALL_MARGIN if self.wall_margin is None else self.wall_margin
+        if not np.isfinite([margin, self.wall_penalty]).all() or margin <= 0 or self.wall_penalty < 0:
             raise ValueError("wall_margin must be positive and wall_penalty nonnegative")
         setpoints = [self.steering_setpoint_rate, self.speed_setpoint_rate, self.min_speed, self.speed_lead]
         if not np.isfinite(setpoints).all() or min(setpoints) <= 0 or self.min_speed > self.max_speed:
@@ -102,7 +106,7 @@ def _score(poses: wp.array(dtype=wp.transform), motion: wp.array(dtype=wp.vec4),
            max_steps: int, stall_steps: int, progress_scale: float,
            collision_penalty: float, lap_bonus: float, time_penalty: float,
            walls: wp.array3d(dtype=float), layers: wp.array(dtype=int), layered: int, origin: wp.vec2,
-           cell: float, length: float, width: float, outline_spacing: float,
+           cell: float, length: float, width: float, flat_walls: wp.array2d(dtype=float),
            wall_margin: float, wall_penalty: float, wall_distance: wp.array(dtype=float)):
     i = wp.tid()
     p = wp.transform_get_translation(poses[i])
@@ -134,16 +138,16 @@ def _score(poses: wp.array(dtype=wp.transform), motion: wp.array(dtype=wp.vec4),
     lap = progress[i] >= 2.0 * wp.pi * float(laps[i] + 1) and not failure
     timeout = lengths[i] >= max_steps and not failure
     r = progress_scale * distance - time_penalty / 60.0
-    # Distance from the car to the nearest wall, measured as its track's collision check does:
-    # the chassis outline on its layer, or the circle round it on a PNG map.
+    # Distance from the car's outline to the nearest wall, as its collision check measures it.
     gap = float(0.0)
     if finite:
+        forward = wp.quat_rotate(wp.transform_get_rotation(poses[i]), wp.vec3(1.0, 0.0, 0.0))
+        heading = wp.atan2(forward[1], forward[0])
         if layered != 0:
-            forward = wp.quat_rotate(wp.transform_get_rotation(poses[i]), wp.vec3(1.0, 0.0, 0.0))
-            gap = box_clearance(walls, layers[i], origin, cell, p, wp.atan2(forward[1], forward[0]),
-                                length, width, outline_spacing) - .5 * outline_spacing
+            gap = box_clearance(walls, layers[i], origin, cell, p, heading, length, width, OUTLINE_SPACING)
         else:
-            gap = layer_clearance(walls, 0, origin, cell, p) - .5 * wp.sqrt(length * length + width * width)
+            gap = body_clearance(flat_walls, origin, cell, p, heading, length, width)
+        gap -= .5 * OUTLINE_SPACING
     wall_distance[i] = gap
     near = wp.max((wall_margin - gap) / wall_margin, 0.0)
     r -= wall_penalty * wp.min(near, 1.0) * wp.min(near, 1.0)
@@ -280,6 +284,8 @@ class RacingEnv:
         # A PNG map or a layered track; progress is scored along its route.
         self.track = track or figure_eight_bridge()
         self.layered = isinstance(self.track, LayeredTrack)
+        if self.config.wall_margin is None:  # resolved here, so checkpoints record the number
+            self.config = replace(self.config, wall_margin=WALL_MARGIN if self.layered else IMAGE_MAP_WALL_MARGIN)
         self.route_length = self.track.route_length
         if backend not in ("graph", "eager"):
             raise ValueError("backend must be graph or eager")
@@ -306,9 +312,11 @@ class RacingEnv:
             self.route_layers = wp.array(self.track.route_layers if self.layered else np.zeros(1, np.int32),
                                          dtype=int, device=self.device)
             self.layers = self.sim.layers if self.layered else wp.zeros(1, dtype=int, device=self.device)
-            # Wall clearance for the reward: the layers' grids, or a PNG map's as one layer.
+            # Wall clearance for the reward: the layers' grids, or a PNG map's one grid.
             self.walls = (self.sim.layer_clearance if self.layered else
-                          wp.array(self.track.clearance[None], dtype=float, device=self.device))
+                          wp.zeros((1, 1, 1), dtype=float, device=self.device))
+            self.flat_walls = (wp.zeros((1, 1), dtype=float, device=self.device) if self.layered else
+                               self.sim.map_clearance)
             self.wall_distance = wp.zeros(self.num_envs, dtype=float, device=self.device)
             self.actions_w = wp.zeros((self.num_envs, 2), dtype=float, device=self.device)
             self.obs_w = wp.zeros((self.num_envs, self.obs_dim), dtype=float, device=self.device)
@@ -397,7 +405,7 @@ class RacingEnv:
             self.route_length, c.max_steps, c.stall_steps,
             c.progress_scale, c.collision_penalty, c.lap_bonus, c.time_penalty,
             self.walls, self.layers, int(self.layered), wp.vec2(*self.track.origin), self.track.resolution,
-            s.vehicle.length, s.vehicle.width, OUTLINE_SPACING, c.wall_margin, c.wall_penalty,
+            s.vehicle.length, s.vehicle.width, self.flat_walls, c.wall_margin, c.wall_penalty,
             self.wall_distance], device=self.device)
         s.lidar.update(s.state, 0.0)
         self._observe(self.final_obs_w)

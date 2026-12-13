@@ -40,8 +40,9 @@ For Colab, use `--video` to export an MP4. [Viewing and video details](docs/play
 | Quick performance check | `uv run warptracer benchmark` | `outputs/quick.json` |
 | Other benchmarks (CUDA): `navigation`, `batches`, `fusion` | `uv run warptracer benchmark navigation` | `outputs/navigation.json` |
 | PPO on the bridge figure eight (1,024 cars, CUDA); asks whether to stream it to Weights & Biases | `uv run warptracer train gpu` | `outputs/ppo/checkpoint.pt` |
-| Prepare a PNG map once (set its meters/pixel) | `uv run warptracer map maps/my-track.png --resolution 0.05` | `outputs/maps/my-track.png` |
-| PPO on your PNG map | `uv run warptracer train gpu --map maps/my-track.png` | `outputs/ppo/checkpoint.pt` |
+| Check a map and preview its lap line | `uv run warptracer map maps/skirk.yaml` | `outputs/maps/skirk.png` |
+| Set the scale of a map with no `.yaml`, once | `uv run warptracer map maps/my-track.png --resolution 0.05` | `outputs/maps/my-track.png` |
+| PPO on your own map (PNG, PGM, JPEG) | `uv run warptracer train gpu --map maps/my-track.png` | `outputs/ppo/checkpoint.pt` |
 | PPO on a layered Cartographer map | `uv run warptracer train gpu --map maps/track_layers.json` | `outputs/ppo/checkpoint.pt` |
 | Evaluate and view a trained policy | `uv run warptracer evaluate --view` | `outputs/ppo/evaluation.npz` |
 | Render an MP4 for Colab | `uv run warptracer demo --video` | `outputs/bridge.mp4` |
@@ -62,7 +63,7 @@ Select **Runtime → Change runtime type → GPU**, then open a notebook:
 - [Layered tracks and maps from Cartographer](docs/layers.md)
 - [Benchmark presets, timing, and batch API](docs/benchmarking.md)
 - [PPO presets, episodes, checkpoints and reference review](docs/ppo.md)
-- [PNG map import, route preview and Colab upload](docs/png-maps.md)
+- [Image maps: import, repair, preview and Colab upload](docs/png-maps.md)
 - [Warp native playback and Colab videos](docs/playback.md)
 - [Vehicle, LiDAR, controls, and saved arrays](docs/reference.md)
 - [Validation results and model limits](VALIDATION.md)

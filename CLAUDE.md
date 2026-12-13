@@ -26,7 +26,8 @@ uv run warptracer demo --seconds 60         # override one setting; see --help f
 
 uv run warptracer view outputs/bridge.npz   # reopen a recording (add --video to render an MP4 instead)
 
-uv run warptracer map maps/my-track.png --resolution 0.05   # create a JSON sidecar + route preview
+uv run warptracer map maps/skirk.yaml                       # check a map (repairing it if needed) + preview
+uv run warptracer map maps/my-track.png --resolution 0.05   # no .yaml: create a JSON sidecar too
 uv run warptracer train smoke               # PPO path check on CPU; presets: smoke, gpu, large
 uv run warptracer train gpu                 # PPO on the bridge figure eight (gpu/large need CUDA)
 uv run warptracer train gpu --map maps/my-track.png         # train on a PNG map
@@ -111,10 +112,14 @@ via ImageIO/FFmpeg). Playback only replays recorded motion at 30 display FPS and
 never reruns physics. Rendering happens after simulation and is excluded from
 reported throughput.
 
-**Maps and PPO.** `maps.py` (`MapTrack`, `load_map`) imports occupancy PNGs
-(white = drivable) as flat tracks with 1 m walls. A PNG needs a same-stem `.json`
-sidecar giving meters per pixel. The ROS-style `.yaml` files under `maps/` are not
-read by `maps.py`. `train.py` runs batched PPO from LiDAR plus vehicle features
+**Maps and PPO.** `maps.py` (`MapTrack`, `load_map`) imports occupancy images
+(white = drivable; PNG/PGM/JPEG/BMP) as flat tracks with 1 m walls, taking the
+scale from a same-stem `.json` sidecar or ROS `.yaml`. `walls.py` traces the wall
+lines and smooths them by at most half a pixel; LiDAR, replay and collision
+(`map_kernels.py`, chassis outline against the distance to those lines) share
+them. A map that fails to import as drawn is repaired by `map_repair.py` (wall
+border, crop, specks, a lap line midway between the walls); a map that imports as
+drawn keeps its pixels and lap line, which `test_map_import.py` pins. `train.py` runs batched PPO from LiDAR plus vehicle features
 (presets `smoke`/`gpu`/`large`) on the bridge figure eight by default, or `--map`. Its two
 actions are rates that move a steering and a speed setpoint (`rl_env._commands`), integrated like
 race_stack's `warporacer_node`; the speed loop in `bicycle_step` follows the speed setpoint.
@@ -145,6 +150,7 @@ duration combinations so adding a new benchmark preset is a dict entry plus
 - Units throughout are meters, kilograms, seconds, radians.
 - When changing physics, tire forces, or terrain, re-run the relevant
   parity/validation tests (`test_lean.py`, `test_slope_gravity.py`, `test_layers.py`,
+  `test_map_collision.py`, `test_walls.py`,
   `test_benchmark.py`'s `validate_pair` path) — fused/graph paths are only trusted
   because they're checked against unfused eager execution.
 - `docs/` has the authoritative behavioral detail for vehicle/sensor parameters

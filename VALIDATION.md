@@ -39,6 +39,48 @@ Colab and rendering performance remain unverified here; the native GPU smoke tes
 is included and skipped locally. Rendering and encoding remain outside simulation
 and PPO throughput measurements.
 
+## Image maps: smooth walls, outline collision, repairs
+
+Checked on 2026-12-12, Windows 11, RTX 4070 Laptop GPU, Python 3.12, Warp 1.17.0.
+Full suite: **266 passed, 1 skipped** (209 passed, 1 skipped before).
+
+Geometry:
+
+- On a ring of known radius (0.05 m/pixel), median LiDAR range error went from
+  1.04 cm (walls traced along pixels) to about 0.2 cm; slanted walls pointed
+  13-27 degrees rms wrong before and under 4.3 degrees after. No wall moves more
+  than half a pixel.
+- Alongside a wall on `berlin`, the car was stopped 19 cm before touching it (the
+  0.29 m circle); contact is now reported within 4.5 cm of a real touch. In 6,000
+  random poses none overlapped a wall without contact.
+- All 11 maps in `maps/` import (5 before). Those 5 keep identical pixels and lap
+  lines. A scripted follower at 1 m/s laps all 11 with no wall contact.
+- Image maps' LiDAR meshes have 4-12 times fewer triangles; training rollout on
+  `berlin` stayed about 200k transitions/s (two runs sharing the GPU).
+
+Training (`train gpu`, 300 updates), each policy then driven 60 s from 512 spawn
+points in the new simulator. "Learned" means the policies lap the track instead
+of crashing or driving it backwards.
+
+| Map | Simulator, wall warning distance | Seeds learned | Crashed | Laps in 60 s |
+| --- | --- | --- | --- | --- |
+| `IV_26` | old (circle, staircase walls) | 3 of 3 | 0.0-2.3% | 1.8-2.7 |
+| `IV_26` | new, 0.2 m | 1 of 5 | 1.8% | 4.0 |
+| `IV_26` | new, 0.36 m (used) | 5 of 5 | 0.0-1.4% | 3.6-4.0 |
+| `berlin` | old | 3 of 3 | 1.6-4.1% | 5.07-5.21 |
+| `berlin` | new, 0.36 m | 3 of 3 | 1.0-2.3% | 4.99-5.20 |
+
+Maps that failed to import before, seed 0: `skirk` 11.4 laps (0.6% crashed),
+`my_map` 1.35 laps (0.2% crashed). `roboracer_map` is not learned by the `gpu`
+preset (3 seeds at 300 updates, 1 at 900) or `large` (2 seeds), though the
+follower drives it: a dead-end pocket at the end of its widest straight, beside a
+hairpin, is reached at speed and policies drive into it. With that pocket painted
+out of a scratch copy, 2 of 2 seeds learned (0.0-0.2% crashed, 3.65 laps); a 3 m/s
+top speed worked for 1 of 2.
+
+Not checked: the real car, and whether real tracks' maps behave like these.
+Layered tracks behave as before.
+
 ## PNG training maps
 
 PNG integration checks use an offset rectangular ring rather than an oval.

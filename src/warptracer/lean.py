@@ -39,6 +39,21 @@ def bicycle_params(vehicle, drive, dt):
 
 
 @wp.func
+def outline_point(k: int, nx: int, ny: int, length: float, width: float):
+    """Sample k of the 2 (nx + ny) round the car's outline, in its own frame."""
+    u, v = float(0.0), float(0.0)
+    if k < nx:
+        u, v = -.5 * length + length * float(k) / float(nx), -.5 * width
+    elif k < nx + ny:
+        u, v = .5 * length, -.5 * width + width * float(k - nx) / float(ny)
+    elif k < 2 * nx + ny:
+        u, v = .5 * length - length * float(k - nx - ny) / float(nx), .5 * width
+    else:
+        u, v = -.5 * length, .5 * width - width * float(k - 2 * nx - ny) / float(ny)
+    return wp.vec2(u, v)
+
+
+@wp.func
 def bicycle_step(pose: wp.transform, state: wp.vec4, command: wp.vec4, control: wp.vec3, params: BicycleParams):
     """One step of motion on the pose's surface; each track kernel adds its own walls."""
     dt, mass, length, width = params.dt, params.mass, params.length, params.width

@@ -34,8 +34,8 @@ class LayeredTrack:
     """Layer 0 is the floor; higher layers are decks. Walls bound each layer.
 
     heights/free are [layers, nx, ny]. route is an ordered closed XYZ centerline
-    and route_layers gives the layer each route sample drives on. Collision uses
-    the same conservative chassis circle as MapTrack, per layer.
+    and route_layers gives the layer each route sample drives on. Collision tests
+    the chassis outline against each layer's walls (see layer_kernels).
     """
     elevation = 0.0
     frequency = 0.0
