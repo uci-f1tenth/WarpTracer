@@ -114,5 +114,6 @@ disparity controller drives two laps in 120 s with zero wall contacts, and PPO
   Other generated layered geometry has no CLI option yet.
 - Imported heights are only as good as the IMU pitch, and a gap in a mapped wall
   lets the road leak out up to 2 m. Layer 0 must be flat.
-- Warp 1.17's flat-shading path scrambles these meshes, so replay draws them
-  with smooth shading (faces still look flat; quads share no vertices).
+- Warp 1.17's flat-shading path scrambles meshes (it uploads 64-bit indices that
+  OpenGL reads as 32-bit), so replay draws layered tracks and PNG maps with smooth
+  shading (faces still look flat; quads share no vertices).

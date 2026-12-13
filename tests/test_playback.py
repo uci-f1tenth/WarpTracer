@@ -84,6 +84,16 @@ def test_frame_uses_xyzw_half_extents_fresh_scan_and_hides_invalid_returns():
     assert (np.abs(renderer.lines[-1][2:]) > 1.e9).any(axis=1).all()
 
 
+@pytest.mark.parametrize("track", [figure_eight_bridge(), map_track()])
+def test_track_meshes_avoid_warps_broken_flat_shading(track):
+    # Warp 1.17 uploads 64-bit indices for flat-shaded meshes but draws them as 32-bit.
+    renderer = Renderer(); meshes = {}
+    renderer.render_mesh = lambda name, vertices, faces, **kwargs: meshes.update({name: kwargs})
+    playback._draw_track(renderer, track)
+    assert {"track/road", "track/walls"} & set(meshes)
+    assert all(kwargs["smooth_shading"] for kwargs in meshes.values())
+
+
 def test_video_encodes_first_and_terminal_frames_and_closes_renderer(tmp_path, monkeypatch):
     renderer = Renderer()
     monkeypatch.setattr(playback, "_make_renderer", lambda *a, **k: renderer)

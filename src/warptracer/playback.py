@@ -138,12 +138,12 @@ def _draw_track(renderer, track):
     identity = _quat_to_gl((0., 0., 0., 1.))
     if isinstance(track, (MapTrack, LayeredTrack)):
         colors = {"road": (.28, .30, .33), "structure": (.45, .40, .34)}
-        # Warp 1.17's flat-shading path scrambles the layered meshes' triangles.
-        # Their quads share no vertices, so smooth shading still renders flat faces.
-        smooth = isinstance(track, LayeredTrack)
+        # Warp 1.17's flat-shading path scrambles triangles: it uploads 64-bit indices
+        # that OpenGL reads as 32-bit. These quads share no vertices, so smooth shading
+        # still renders flat faces.
         for name, (vertices, faces) in track.mesh_parts().items():
             color = colors.get(name, (.60, .60, .60))
-            renderer.render_mesh(f"track/{name}", _to_gl(vertices), faces, colors=color, smooth_shading=smooth)
+            renderer.render_mesh(f"track/{name}", _to_gl(vertices), faces, colors=color, smooth_shading=True)
     else:
         renderer.render_box("floor", tuple(_to_gl((0, 0, -.03))), identity,
                             _extent_to_gl(((track.length+2*track.barrier_thickness)/2,
