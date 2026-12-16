@@ -26,6 +26,9 @@ uv run warptracer demo --seconds 60         # override one setting; see --help f
 
 uv run warptracer view outputs/bridge.npz   # reopen a recording (add --video to render an MP4 instead)
 
+uv run warptracer config                    # write warptracer.toml (every setting commented out), or list what it sets
+uv run warptracer demo --config other.toml  # any command but map: read another settings file
+
 uv run warptracer map maps/skirk.yaml                       # check a map (repairing it if needed) + preview
 uv run warptracer map maps/my-track.png --resolution 0.05   # no .yaml: create a JSON sidecar too
 uv run warptracer train smoke               # PPO path check on CPU; presets: smoke, gpu, large
@@ -143,10 +146,19 @@ maps (`load_map("<prefix>_layers.json")`, so `--map` takes it): heights from the
 mapping lap's IMU pitch, roads out to the mapped walls. See `docs/layers.md`.
 
 **CLI.** `cli.py` is a thin dispatcher (`demo`, `benchmark`, `train`, `evaluate`,
-`map`, `view`) to the `main` of `demo.py`, `benchmark.py`, `train.py`, `maps.py`
-and `playback.py`. `benchmark.py:PRESETS` centralizes workload/device/env-count/
+`map`, `view`, `config`) to the `main` of `demo.py`, `benchmark.py`, `train.py`, `maps.py`,
+`playback.py` and `settings.py`. `benchmark.py:PRESETS` centralizes workload/device/env-count/
 duration combinations so adding a new benchmark preset is a dict entry plus
 `make_runner` wiring, not new argument-parsing code.
+
+**Settings file.** `settings.py` layers the git-ignored `warptracer.toml` (one table
+per command, plus `[demo.disparity]`, `[train.episode]` and `[train.ppo]` for dataclasses
+with no flags) under typed flags: code defaults < the file's preset < the file's values
+< a typed preset < typed flags. Each command declares a `settings.Command` and calls
+`settings.parse` in place of `parse_args`; `warptracer config` writes the template from
+those declarations, so a new flag reaches the file with no extra code (under "More
+settings" until it is added to its command's `groups`, which order the template). Tests run as if
+the file were absent (`tests/conftest.py`). See `docs/config.md`.
 
 ## Working in this codebase
 
@@ -157,8 +169,8 @@ duration combinations so adding a new benchmark preset is a dict entry plus
   `test_benchmark.py`'s `validate_pair` path) — fused/graph paths are only trusted
   because they're checked against unfused eager execution.
 - `docs/` has the authoritative behavioral detail for vehicle/sensor parameters
-  (`docs/reference.md`), the disparity controller (`docs/navigation.md`), benchmark
-  presets/units (`docs/benchmarking.md`), playback/video (`docs/playback.md`),
+  (`docs/reference.md`), the settings file (`docs/config.md`), the disparity
+  controller (`docs/navigation.md`), benchmark presets/units (`docs/benchmarking.md`), playback/video (`docs/playback.md`),
   layered tracks and Cartographer maps (`docs/layers.md`), image maps
   (`docs/png-maps.md`) and PPO (`docs/ppo.md`).
   Prefer updating these alongside behavior changes rather than duplicating detail

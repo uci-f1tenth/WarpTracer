@@ -12,6 +12,7 @@ from scipy.spatial.transform import Rotation
 from .layers import LayeredTrack
 from .maps import MapTrack, restore_track, track_state
 from .scene import Track, Vehicle
+from .settings import Command, parse
 
 # WarpTracer's world is Z-up (X forward, Y left); the installed Warp 1.17 OpenGL
 # renderer's up_axis="Z" mode disagrees with itself (its camera and its shape
@@ -272,7 +273,7 @@ def play(trajectory, track, vehicle, *, video=None, fps=30, width=960, height=64
         renderer.close()
 
 
-def main(argv=None):
+def _parser():
     parser = argparse.ArgumentParser(prog="warptracer view", description="View a recording using Warp, or export an MP4")
     parser.add_argument("recording", type=Path)
     parser.add_argument("--video", nargs="?", const=True, type=Path, help="Export MP4 offscreen; defaults beside the recording")
@@ -280,7 +281,16 @@ def main(argv=None):
     parser.add_argument("--follow", nargs="?", const=20.0, type=float, default=None,
                         help="Top-down camera tracking the car instead of a fixed wide shot; "
                              "optional meters of altitude (default 20); useful on large tracks")
-    args = parser.parse_args(argv)
+    return parser
+
+
+# Exporting a video is a choice for one recording, so the file only holds the camera and device.
+COMMAND = Command("view", _parser, exclude=("video",))
+
+
+def main(argv=None):
+    resolved = parse(COMMAND, argv)
+    args, parser = resolved.args, resolved.parser
     try:
         trajectory, track, vehicle = load_recording(args.recording)
         video = args.recording.with_suffix(".mp4") if args.video is True else args.video

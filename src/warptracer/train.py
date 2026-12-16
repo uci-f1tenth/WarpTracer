@@ -14,12 +14,14 @@ from .ppo import CHECKPOINT_VERSION, PPO, PPOConfig, ActorCritic
 from .rl_env import RacingEnv, EpisodeConfig
 from .layers import figure_eight_bridge
 from .maps import MapTrack, load_map, restore_track, save_preview, track_state
+from .settings import Command, Section, check, parse, show
 
 
+# A preset sets flags and, under "ppo", [train.ppo] fields; the settings file can override any of them.
 PRESETS = {
-    "smoke": dict(device="cpu", updates=3, envs=8, rollout=32, hidden=64),
-    "gpu": dict(device="cuda:0", updates=300, envs=1024, rollout=64, hidden=128),
-    "large": dict(device="cuda:0", updates=300, envs=4096, rollout=32, hidden=128),
+    "smoke": dict(device="cpu", updates=3, envs=8, ppo=dict(rollout_steps=32, hidden=64)),
+    "gpu": dict(device="cuda:0", updates=300, envs=1024, ppo=dict(rollout_steps=64, hidden=128)),
+    "large": dict(device="cuda:0", updates=300, envs=4096, ppo=dict(rollout_steps=32, hidden=128)),
 }
 
 
@@ -82,11 +84,24 @@ def _wandb_login():
         return None
 
 
-def _log_evaluation(wandb, run, checkpoint, output, device, step):
+def _ignored_on_resume(resolved, episode, config, track):
+    """The settings file's values a resumed run can't use: the checkpoint's own win."""
+    saved = {"envs": episode.num_envs, **{f"episode.{k}": v for k, v in asdict(episode).items()},
+             **{f"ppo.{k}": v for k, v in asdict(config).items()}}
+    ignored = [f"{key}={show(value)} (checkpoint {saved[key]})" for key, value in resolved.from_file.items()
+               if key in saved and value != saved[key]]
+    path = resolved.from_file.get("map")
+    if path is not None and path.stem != track.name:  # a name check: loading the map only to compare costs time
+        ignored.append(f"map={show(path)} (checkpoint {track.name})")
+    return ignored
+
+
+def _log_evaluation(wandb, run, checkpoint, output, device, step, settings_file=None):
     """Evaluate the final policy once and send its result and Warp video to the run."""
     started = time.time()
     try:
-        evaluate([str(checkpoint), "--device", device, "--output", str(output), "--video"])
+        evaluate([str(checkpoint), "--device", device, "--output", str(output), "--video",
+                  *(["--config", str(settings_file)] if settings_file else [])])
     except SystemExit:  # video rendering failed; evaluate already said why
         pass
     except Exception as error:  # training is already saved; don't lose the run over its evaluation
@@ -106,36 +121,71 @@ def _log_evaluation(wandb, run, checkpoint, output, device, step):
         run.log(log, step=step)
 
 
-def main(argv=None):
-    parser = argparse.ArgumentParser(description="PPO on the bridge figure eight or a map; presets choose training settings")
+def _parser():
+    parser = argparse.ArgumentParser(prog="warptracer train",
+                                     description="PPO on the bridge figure eight or a map; presets choose training settings")
     parser.add_argument("preset", choices=PRESETS, nargs="?", default="gpu")
     parser.add_argument("--device", help="CPU or CUDA device override")
     parser.add_argument("--updates", type=int, help="Additional PPO updates for this run")
     parser.add_argument("--envs", type=int, help="Override batch size")
-    parser.add_argument("--seed", type=int, default=0)
-    parser.add_argument("--output", type=Path, default=Path("outputs/ppo"))
-    parser.add_argument("--resume", type=Path)
+    parser.add_argument("--seed", type=int, default=0, help="Random seed for the cars and the network")
+    parser.add_argument("--output", type=Path, default=Path("outputs/ppo"),
+                        help="Folder for the checkpoint, training log and settings")
+    parser.add_argument("--resume", type=Path, help="Checkpoint to continue; it keeps its own episode and PPO settings")
     parser.add_argument("--map", type=Path, help="Map image (PNG, PGM, JPEG, BMP) with a .yaml or .json beside "
                         "it, either of those, or a layered Cartographer map's <prefix>_layers.json; "
                         "default: the bridge figure eight (docs/layers.md)")
     parser.add_argument("--wandb", action=argparse.BooleanOptionalAction, default=None,
                         help="Log training to Weights & Biases (default: ask at a terminal, otherwise no)")
-    args = parser.parse_args(argv)
-    chosen = PRESETS[args.preset]
-    device = args.device or chosen["device"]
-    updates = chosen["updates"] if args.updates is None else args.updates
-    envs = chosen["envs"] if args.envs is None else args.envs
+    return parser
+
+
+# [train.episode] is the reward and episode (rl_env.EpisodeConfig); [train.ppo] the learner (ppo.PPOConfig).
+COMMAND = Command(
+    "train", _parser, presets=PRESETS,
+    groups=(("Preset and size", ("preset", "updates", "envs", "device")),
+            ("Track and seed", ("map", "seed")),
+            ("Saving, resuming and logging", ("output", "resume", "wandb"))),
+    sections=(
+        Section("episode", EpisodeConfig, exclude=("num_envs", "seed"),
+                help="Episode and reward (docs/ppo.md); --resume keeps the checkpoint's",
+                groups=(("Episode end", ("max_steps", "stall_steps")),
+                        ("Speed and steering", ("start_speed", "max_speed", "min_speed", "speed_lead",
+                                                "steering_setpoint_rate", "speed_setpoint_rate")),
+                        ("Observation", ("lidar_scale",)),
+                        ("Reward", ("progress_scale", "lap_bonus", "collision_penalty", "time_penalty",
+                                    "wall_margin", "wall_penalty")))),
+        Section("ppo", PPOConfig, help="The PPO learner (docs/ppo.md); --resume keeps the checkpoint's",
+                groups=(("Rollout and network", ("rollout_steps", "hidden")),
+                        ("Optimizer", ("learning_rate", "epochs", "minibatches", "max_grad_norm", "target_kl")),
+                        ("Returns", ("gamma", "gae_lambda")),
+                        ("Loss", ("clip", "value_clip", "value_coefficient", "entropy_coefficient"))))))
+
+
+def main(argv=None):
+    resolved = parse(COMMAND, argv)
+    args, parser = resolved.args, resolved.parser
+    device, updates, envs = args.device, args.updates, args.envs
     if updates < 1 or envs < 1:
         parser.error("updates and envs must be positive")
-    wandb = _wandb_login() if _wants_wandb(args.wandb) else None
+    try:
+        episode = EpisodeConfig(num_envs=envs, seed=args.seed, **resolved.sections["episode"])
+        config = PPOConfig(**resolved.sections["ppo"])
+    except ValueError as error:
+        parser.error(str(error))
+    wants_wandb = _wants_wandb(args.wandb)
+    if wants_wandb and resolved.source:
+        try:  # the final evaluation reads [evaluate]: find its mistakes now, not after training
+            check(EVALUATE, resolved.source)
+        except ValueError as error:
+            parser.error(str(error))
+    wandb = _wandb_login() if wants_wandb else None
     wp.init()
     if device.startswith("cuda") and (not wp.is_cuda_available() or not torch.cuda.is_available()):
         parser.error("CUDA is unavailable. Select a Colab GPU runtime, or run the smoke preset on CPU")
     if device == "cpu":
         torch.set_num_threads(min(4, torch.get_num_threads()))
     torch.manual_seed(args.seed)
-    episode = EpisodeConfig(num_envs=envs, seed=args.seed)
-    config = PPOConfig(rollout_steps=chosen["rollout"], hidden=chosen["hidden"])
     state = None
     if args.resume:
         state = torch.load(args.resume, map_location="cpu", weights_only=True)
@@ -143,16 +193,27 @@ def main(argv=None):
             parser.error(_old_checkpoint(state))
         episode = EpisodeConfig(**state["environment"]["config"])
         config = PPOConfig(**state["ppo_config"])
-        if args.envs is not None and args.envs != episode.num_envs:
+        if "envs" in resolved.typed and args.envs != episode.num_envs:
             parser.error("Resuming requires the checkpoint environment count")
+    # A resumed run keeps its saved track: only a typed --map is loaded to check it matches.
+    map_path = None if state and "map" not in resolved.typed else args.map
     try:
-        chosen_track = load_map(args.map) if args.map else figure_eight_bridge()
+        chosen_track = load_map(map_path) if map_path else figure_eight_bridge()
         track = restore_track(state["environment"]["track"]) if state else chosen_track
-        if state and args.map and track_state(chosen_track) != state["environment"]["track"]:
+        if state and map_path and track_state(chosen_track) != state["environment"]["track"]:
             parser.error("Resume uses the saved track; --map must match that checkpoint")
     except (ValueError, OSError, KeyError) as error:
         parser.error(str(error))
-    if args.map and isinstance(chosen_track, MapTrack):
+    record = resolved.record()  # what this run used, so the checkpoint's values on a resume
+    record["values"].update(envs=episode.num_envs, map=map_path.as_posix() if map_path else None,
+                            episode=asdict(episode), ppo=asdict(config))
+    if state:
+        ignored = _ignored_on_resume(resolved, episode, config, track)
+        if ignored:
+            record["ignored_on_resume"] = ignored
+            print(f"Resuming with the checkpoint's settings; ignoring {resolved.source}'s {', '.join(ignored)}",
+                  flush=True)
+    if map_path and isinstance(chosen_track, MapTrack):
         save_preview(chosen_track, args.output / "map.png")
     env = RacingEnv(episode, device=device, track=track)
     trainer = PPO(env, config)
@@ -162,9 +223,9 @@ def main(argv=None):
     checkpoint = args.output / "checkpoint.pt"
     settings = {"preset": args.preset, "device": device, "episode": asdict(episode), "ppo": asdict(config),
                 "map": track.name,
-                "map_source": str(args.map) if args.map else None,
+                "map_source": str(map_path) if map_path else None,
                 "additional_updates": updates, "starting_iteration": trainer.iteration,
-                "resumed_from": str(args.resume) if args.resume else None}
+                "resumed_from": str(args.resume) if args.resume else None, "settings": record}
     (args.output / "config.json").write_text(json.dumps(settings, indent=2) + "\n")
     log_path = args.output / "training.jsonl"
     if args.resume and args.resume.resolve() == checkpoint.resolve():
@@ -210,22 +271,36 @@ def main(argv=None):
         return
     print(f"Saved {checkpoint}; evaluate with: uv run warptracer evaluate {checkpoint}", flush=True)
     if run is not None:
-        _log_evaluation(wandb, run, checkpoint, args.output / "evaluation", device, trainer.global_step)
+        _log_evaluation(wandb, run, checkpoint, args.output / "evaluation", device, trainer.global_step,
+                        resolved.source)
         run.finish()
 
 
-def evaluate(argv=None):
-    parser = argparse.ArgumentParser(description="Deterministic single-car policy evaluation and interactive replay")
-    parser.add_argument("checkpoint", type=Path, nargs="?", default=Path("outputs/ppo/checkpoint.pt"))
-    parser.add_argument("--device", default=None)
-    parser.add_argument("--output", type=Path, default=Path("outputs/ppo/evaluation"))
+def _evaluate_parser():
+    parser = argparse.ArgumentParser(prog="warptracer evaluate",
+                                     description="Deterministic single-car policy evaluation and interactive replay")
+    parser.add_argument("checkpoint", type=Path, nargs="?", default=Path("outputs/ppo/checkpoint.pt"),
+                        help="Checkpoint to evaluate")
+    parser.add_argument("--device", default=None, help="cpu or cuda:0; default selects available CUDA")
+    parser.add_argument("--output", type=Path, default=Path("outputs/ppo/evaluation"),
+                        help="Path for the summary (.json), recording (.npz) and video (.mp4)")
     display = parser.add_mutually_exclusive_group()
     display.add_argument("--view", action="store_true", help="Open the recording in Warp's native viewer")
     display.add_argument("--video", action="store_true", help="Render a Warp MP4 after evaluation (Colab/offscreen)")
     parser.add_argument("--follow", nargs="?", const=20.0, type=float, default=None,
                         help="Top-down camera tracking the car instead of a fixed wide shot; "
                              "optional meters of altitude (default 20); useful on large tracks")
-    args = parser.parse_args(argv)
+    return parser
+
+
+EVALUATE = Command("evaluate", _evaluate_parser, exclusive=(("view", "video"),),
+                   groups=(("Policy", ("checkpoint", "device")),
+                           ("Recording and viewing", ("output", "view", "video", "follow"))))
+
+
+def evaluate(argv=None):
+    resolved = parse(EVALUATE, argv)
+    args, parser = resolved.args, resolved.parser
     state = torch.load(args.checkpoint, map_location="cpu", weights_only=True)
     if state.get("format_version") != CHECKPOINT_VERSION:
         parser.error(_old_checkpoint(state))
@@ -277,7 +352,7 @@ def evaluate(argv=None):
                "completed_laps": len(lap_times), "lap_times": lap_times, "termination_reason": reason, "transitions": frame+1, "simulated_seconds": (frame+1)/60,
                "closest_wall_m": closest_wall}
     args.output.parent.mkdir(parents=True, exist_ok=True)
-    args.output.with_suffix(".json").write_text(json.dumps(metrics, indent=2) + "\n")
+    args.output.with_suffix(".json").write_text(json.dumps({**metrics, "settings": resolved.record()}, indent=2) + "\n")
     if poses:
         from .simulation import Trajectory
         from .lidar import LidarRecording

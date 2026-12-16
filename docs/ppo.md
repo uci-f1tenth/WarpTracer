@@ -65,7 +65,8 @@ uv run warptracer train gpu --resume outputs/ppo/checkpoint.pt
 ```
 
 `--updates`, `--envs`, `--seed` and `--output` are optional overrides, not required
-for ordinary runs. A resume restores the saved car count and architecture;
+for ordinary runs. The reward, episode and PPO settings have no flags; set them in
+`warptracer.toml`'s `[train.episode]` and `[train.ppo]` ([settings file](config.md)). A resume restores the saved car count and architecture;
 changing the count while resuming is rejected. CPU/GPU migration is supported,
 but exact stochastic continuation is only expected on the same device/runtime.
 

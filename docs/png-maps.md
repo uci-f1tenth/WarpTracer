@@ -28,6 +28,8 @@ bridge figure eight. `large` selects 4,096 cars; `smoke` checks the path on CPU.
 origin of the `.json` or `.yaml` of the same name; if that file names another image,
 yours is loaded and a note says so. The output directory is still `outputs/ppo`; use
 a different `--output` directory if you want to keep another experiment's checkpoints.
+To train on the same map every time, set `map` (and `output`) under `[train]` in
+`warptracer.toml` instead ([settings file](config.md)); `--map` typed still wins.
 
 The checkpoint embeds the occupancy bitmap, route, scale and origin. Evaluation
 and resume restore that geometry even if the original files are moved.

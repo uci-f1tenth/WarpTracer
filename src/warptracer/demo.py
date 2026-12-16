@@ -13,9 +13,10 @@ from .execution import TransitionRunner
 from .layers import LayeredTrack, figure_eight_bridge
 from .maps import load_map, save_preview
 from .playback import play, save_recording
+from .settings import Command, Section, parse
 
 
-def main(argv=None):
+def _parser():
     parser = argparse.ArgumentParser(prog="warptracer demo",
                                      description="Disparity-controller drive on the bridge figure eight or a map, "
                                                  "recorded for replay")
@@ -26,9 +27,9 @@ def main(argv=None):
     parser.add_argument("--backend", choices=("eager", "graph"), default="graph", help="Execution backend")
     parser.add_argument("--max-speed", type=float, default=1.5, help="Disparity target speed limit in m/s")
     parser.add_argument("--device", default=None, help="cpu or cuda:0; default selects available CUDA")
-    parser.add_argument("--seconds", type=float, default=120.0)
-    parser.add_argument("--physics-hz", type=int, default=240)
-    parser.add_argument("--record-fps", type=int, default=30)
+    parser.add_argument("--seconds", type=float, default=120.0, help="Simulated seconds to drive")
+    parser.add_argument("--physics-hz", type=int, default=240, help="Physics steps per simulated second")
+    parser.add_argument("--record-fps", type=int, default=30, help="Recorded frames per simulated second")
     parser.add_argument("--lidar-beams", type=int, default=LidarConfig.beams, help="Rays per scan (default: 108)")
     parser.add_argument("--lidar-hz", type=int, default=60, help="Scan rate (default: 60), must divide physics Hz")
     display = parser.add_mutually_exclusive_group()
@@ -37,8 +38,29 @@ def main(argv=None):
     parser.add_argument("--follow", nargs="?", const=20.0, type=float, default=None,
                         help="Top-down camera tracking the car instead of a fixed wide shot; "
                              "optional meters of altitude (default 20); useful on large tracks")
-    parser.add_argument("--output", type=Path, default=Path("outputs"))
-    args = parser.parse_args(argv)
+    parser.add_argument("--output", type=Path, default=Path("outputs"), help="Folder for the recording")
+    return parser
+
+
+# [demo.disparity] tunes the controller; its speed limit is the --max-speed flag.
+COMMAND = Command(
+    "demo", _parser, exclusive=(("view", "video"),),
+    groups=(("Track and driving", ("map", "seconds", "max_speed")),
+            ("Simulation and LiDAR", ("physics_hz", "lidar_beams", "lidar_hz", "backend", "device")),
+            ("Recording and viewing", ("record_fps", "output", "view", "video", "follow"))),
+    sections=(Section("disparity", DisparityConfig, exclude=("max_speed",),
+                      help="The disparity controller (docs/navigation.md); its speed limit is [demo] max_speed",
+                      groups=(("Finding gaps", ("disparity_threshold", "safety_margin", "search_degrees", "range_cap")),
+                              ("Steering and stopping", ("steering_lookahead", "stop_margin")))),))
+
+
+def main(argv=None):
+    resolved = parse(COMMAND, argv)
+    args, parser = resolved.args, resolved.parser
+    try:
+        disparity = DisparityConfig(max_speed=args.max_speed, **resolved.sections["disparity"])
+    except ValueError as error:
+        parser.error(str(error))
     try:
         track = load_map(args.map) if args.map else figure_eight_bridge()
     except (ValueError, OSError, KeyError) as error:
@@ -49,9 +71,10 @@ def main(argv=None):
     sim = Simulation(track=track, device=args.device, physics_hz=args.physics_hz,
                      lidar=LidarConfig(beams=args.lidar_beams, frequency=args.lidar_hz))
     runner = TransitionRunner(sim, controller="disparity", backend=args.backend, integrator="fused",
-                              substeps=sim.lidar_stride, disparity_config=DisparityConfig(max_speed=args.max_speed))
+                              substeps=sim.lidar_stride, disparity_config=disparity)
     trajectory = sim.run(args.seconds, args.record_fps, runner=runner)
     trajectory.metadata["disparity"] = asdict(runner.navigator.config)
+    trajectory.metadata["settings"] = resolved.record()
     progress = max(0.0, track.route_progress(trajectory.poses))
     trajectory.metadata["lap_progress"] = progress
     trajectory.metadata["completed_laps"] = int(progress)

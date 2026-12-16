@@ -41,6 +41,10 @@ recording, use `uv run warptracer view outputs/bridge.npz --video`.
 
 ## Recordings and requirements
 
+In `warptracer.toml`, `view = true` or `video = true` under `[demo]` or `[evaluate]`,
+and `follow = 20` under those or `[view]`, save typing these each time; a typed
+`--view` or `--video` replaces the file's choice ([settings file](config.md)).
+
 Without `--view` or `--video`, demos/evaluation only save arrays and metadata;
 no graphics module or display context is initialized. Training and benchmarks
 also remain headless.
