@@ -134,8 +134,8 @@ def _score(poses: wp.array(dtype=wp.transform), motion: wp.array(dtype=wp.vec4),
     lap = progress[i] >= 2.0 * wp.pi * float(laps[i] + 1) and not failure
     timeout = lengths[i] >= max_steps and not failure
     r = progress_scale * distance - time_penalty / 60.0
-    # Distance from the car to the nearest wall, measured as its track's collision check does:
-    # the chassis outline on its layer, or the circle round it on a PNG map.
+    # Distance from the car to the nearest wall: from the chassis outline on its layer, or from
+    # the circle round it on an image map (whose collision check tests the outline instead).
     gap = float(0.0)
     if finite:
         if layered != 0:

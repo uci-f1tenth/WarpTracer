@@ -2,7 +2,7 @@
 
 A minimal GPU racing simulator built on NVIDIA Warp: box cars with vehicle-mounted
 LiDAR, driven by a reactive disparity controller or a PPO policy. Cars run on a
-two-layer figure eight that crosses over itself, a PNG occupancy map, or a layered
+two-layer figure eight that crosses over itself, an occupancy image, or a layered
 map built by the real car's Cartographer. Physics, sensing and PPO rollouts run on CUDA, with thousands of
 independent cars in a batch; everything also works on CPU for small checks. Cars
 cannot see or collide with each other.
@@ -36,12 +36,13 @@ For Colab, use `--video` to export an MP4. [Viewing and video details](docs/play
 | What you want | Command | Output |
 | --- | --- | --- |
 | Under and over a bridge, with native playback | `uv run warptracer demo --view` | `outputs/bridge.npz` |
-| Drive a PNG or layered map | `uv run warptracer demo --map maps/wavy_ring.png` | `outputs/wavy_ring.npz` |
+| Drive an image or layered map | `uv run warptracer demo --map maps/wavy_ring.png` | `outputs/wavy_ring.npz` |
 | Quick performance check | `uv run warptracer benchmark` | `outputs/quick.json` |
 | Other benchmarks (CUDA): `navigation`, `batches`, `fusion` | `uv run warptracer benchmark navigation` | `outputs/navigation.json` |
 | PPO on the bridge figure eight (1,024 cars, CUDA); asks whether to stream it to Weights & Biases | `uv run warptracer train gpu` | `outputs/ppo/checkpoint.pt` |
-| Prepare a PNG map once (set its meters/pixel) | `uv run warptracer map maps/my-track.png --resolution 0.05` | `outputs/maps/my-track.png` |
-| PPO on your PNG map | `uv run warptracer train gpu --map maps/my-track.png` | `outputs/ppo/checkpoint.pt` |
+| Check a map and preview its lap line | `uv run warptracer map maps/skirk.yaml` | `outputs/maps/skirk.png` |
+| Set the scale of a map with no `.yaml`, once | `uv run warptracer map maps/my-track.png --resolution 0.05` | `outputs/maps/my-track.png` |
+| PPO on your own map (PNG, PGM, JPEG, BMP) | `uv run warptracer train gpu --map maps/my-track.png` | `outputs/ppo/checkpoint.pt` |
 | PPO on a layered Cartographer map | `uv run warptracer train gpu --map maps/track_layers.json` | `outputs/ppo/checkpoint.pt` |
 | Evaluate and view a trained policy | `uv run warptracer evaluate --view` | `outputs/ppo/evaluation.npz` |
 | Render an MP4 for Colab | `uv run warptracer demo --video` | `outputs/bridge.mp4` |
@@ -62,7 +63,7 @@ Select **Runtime → Change runtime type → GPU**, then open a notebook:
 - [Layered tracks and maps from Cartographer](docs/layers.md)
 - [Benchmark presets, timing, and batch API](docs/benchmarking.md)
 - [PPO presets, episodes, checkpoints and reference review](docs/ppo.md)
-- [PNG map import, route preview and Colab upload](docs/png-maps.md)
+- [Image maps: import, repair, preview and Colab upload](docs/png-maps.md)
 - [Warp native playback and Colab videos](docs/playback.md)
 - [Vehicle, LiDAR, controls, and saved arrays](docs/reference.md)
 - [Validation results and model limits](VALIDATION.md)

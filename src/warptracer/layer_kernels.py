@@ -1,6 +1,6 @@
 """Layered 2.5D road following and collision on the device; see layers.py."""
 import warp as wp
-from .lean import BicycleParams, bicycle_step
+from .lean import BicycleParams, bicycle_step, outline_point
 
 wp.set_module_options({"enable_backward": False})
 
@@ -64,17 +64,8 @@ def box_clearance(grid: wp.array3d(dtype=float), layer: int, origin: wp.vec2, ce
     ny = int(wp.ceil(width / spacing))
     best = float(1.0e10)
     for k in range(2 * (nx + ny)):
-        # Walk the perimeter: front, left, back, right edges.
-        u, v = float(0.0), float(0.0)
-        if k < nx:
-            u, v = -.5 * length + length * float(k) / float(nx), -.5 * width
-        elif k < nx + ny:
-            u, v = .5 * length, -.5 * width + width * float(k - nx) / float(ny)
-        elif k < 2 * nx + ny:
-            u, v = .5 * length - length * float(k - nx - ny) / float(nx), .5 * width
-        else:
-            u, v = -.5 * length, .5 * width - width * float(k - 2 * nx - ny) / float(ny)
-        q = wp.vec3(p[0] + c * u - s * v, p[1] + s * u + c * v, p[2])
+        o = outline_point(k, nx, ny, length, width)
+        q = wp.vec3(p[0] + c * o[0] - s * o[1], p[1] + s * o[0] + c * o[1], p[2])
         best = wp.min(best, layer_clearance(grid, layer, origin, cell, q))
     return best
 
@@ -103,7 +94,7 @@ def integrate_layers(poses: wp.array(dtype=wp.transform), motion: wp.array(dtype
         hit = 0
         if wp.isfinite(b[0]) and wp.isfinite(b[1]):
             # Chassis outline against this layer's walls only, padded by half the
-            # substep travel. Unlike the flat map, a move that increases clearance
+            # substep travel. As on image maps, a move that increases clearance
             # is allowed, so a car touching a wall can still steer away.
             forward = wp.quat_rotate(wp.transform_get_rotation(pose), wp.vec3(1.0, 0.0, 0.0))
             before = box_clearance(clearance, layer, origin, cell, a, wp.atan2(forward[1], forward[0]),

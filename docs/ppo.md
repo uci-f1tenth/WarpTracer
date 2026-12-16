@@ -3,7 +3,7 @@
 PPO moves a steering-angle setpoint and a speed setpoint, as race_stack's
 `warporacer_node` does on the real car, from 108 LiDAR beams and eight
 vehicle, terrain and setpoint features. Cars are independent copies of the chosen track: by
-default the two-layer bridge figure eight, or a PNG or layered map. Training uses
+default the two-layer bridge figure eight, or an image or layered map. Training uses
 lean physics, mesh LiDAR and 60 Hz control (four 240 Hz substeps).
 
 ## Run it
@@ -24,9 +24,10 @@ CUDA-enabled; Windows resolves a CUDA build from a separate PyTorch wheel index
 configured in `pyproject.toml`'s `[tool.uv.sources]`; macOS installs the CPU/MPS
 build.
 
-To choose a PNG, prepare its scale once, then add `--map maps/my-track.png` to
-the training command. The preset still controls the training budget and car count.
-See [PNG maps](png-maps.md) for the short local workflow and Colab upload cell.
+To train on a map image, add `--map maps/skirk.yaml` (or the image beside it) to
+the training command; an image without a `.yaml` needs its scale set once. The
+preset still controls the training budget and car count. See
+[image maps](png-maps.md) for the short local workflow and Colab upload cell.
 Map geometry is embedded in checkpoints and automatically restored for evaluation/resume.
 
 Without `--map`, cars train on the two-layer figure eight from
@@ -49,7 +50,8 @@ exceeds 0.02. Hidden layers have 128 units (64 in smoke); learning rate is
 PyTorch autograd/Adam. Torch compilation and mixed precision are future measured
 optimizations, rather than prerequisites to establish a correct baseline.
 
-Training writes `outputs/ppo/training.jsonl`, `config.json` and `checkpoint.pt`.
+Training writes `outputs/ppo/training.jsonl`, `config.json` and `checkpoint.pt`,
+and with an image `--map` a preview of what will be driven, `map.png`.
 The checkpoint includes actor, critic, optimizer, RNG state, episode buffers,
 vehicle state and update counters. It is saved atomically before training, after
 the first update of each run, every 25 updates, and at completion. An interrupted
@@ -94,8 +96,9 @@ Evaluation creates a separate one-car environment and uses deterministic actions
 through as many laps as the car completes. Use
 `uv run warptracer view outputs/ppo/evaluation.npz` for native playback;
 `evaluation.json` reports return, lap progress, completed laps, the simulated time
-at each lap line (`lap_times`), the closest the car came to a wall (`closest_wall_m`)
-and the end reason. A single replay is a behavior check, not a
+at each lap line (`lap_times`), the closest the car came to a wall (`closest_wall_m`,
+measured as the wall margin below, so on image maps it can be negative without
+contact) and the end reason. A single replay is a behavior check, not a
 multi-seed policy-quality result. Evaluation retains the terminal state instead
 of auto-resetting. The replay includes the initial pose, 30 Hz samples and the
 final pose/scan, including episodes that end on their first transition. You can
@@ -133,7 +136,7 @@ inspected between updates.
 | Observation 112–113 | Surface grade along/across the chassis, from its tilt, normalized to 20%; zero on flat maps |
 | Observation 114–115 | Steering setpoint / 0.418 rad and speed setpoint / 6 m/s |
 | Reward | 2 × signed route arc progress in meters (about 92 per lap of the bridge), minus 0.01 per simulated second |
-| Wall margin | Within 0.2 m of a wall, minus 0.2 × ((0.2 − distance) / 0.2)² per transition: about a quarter of a transition's progress at 10 cm, a full one's at contact. Distance is measured as the track's collision check does (chassis outline on layered tracks, enclosing circle on PNG maps) |
+| Wall margin | Within 0.2 m of a wall, minus 0.2 × ((0.2 − distance) / 0.2)² per transition: about a quarter of a transition's progress at 10 cm, a full one's at zero. Distance is measured from the chassis outline on layered tracks, and on image maps from the 0.29 m circle enclosing the chassis, although collisions there test the outline: the penalty starts with the car's side about 0.36 m from a wall and is at its full value from about 0.16 m until contact |
 | Collision/nonfinite/stall | Terminal, reward -50 (with the future reward it ends, about 5.7 s of driving on the bridge); stall means speed ≤0.05 m/s for 600 transitions |
 | Completed forward lap | Additional reward +5, once per lap; the episode continues |
 | Episode time limit | Truncated after 3,600 transitions; retains the pre-reset critic bootstrap |
@@ -192,14 +195,17 @@ Warp interoperability: [v1.17 stream_from_torch](https://nvidia.github.io/warp/v
 
 ## Limits
 
-Supported tasks are flat PNG occupancy tracks and layered tracks (the generated
+Supported tasks are flat image maps and layered tracks (the generated
 bridge figure eight or one mapped by the car), with mesh LiDAR on lean physics.
 Checkpoints from the removed oval track no longer load. Domain randomization,
 reverse driving, multi-car interactions and calibrated tire dynamics remain future
 work. Checkpoints trained before the car's measured acceleration, braking and grip
 (December 2026; 2 m/s², 4 m/s² and friction 0.6 before) learned different dynamics
 and should be retrained. Slope gravity applies during training, so checkpoints from before it was
-added were trained on different dynamics and should be retrained. The environment is a Torch vector interface, not a Gymnasium adapter.
+added were trained on different dynamics and should be retrained. Image maps moved from a
+collision circle to the chassis outline in December 2026; policies trained on one
+before that still load and lap, but retrain for the best result. The environment is a
+Torch vector interface, not a Gymnasium adapter.
 CPU correctness/learning checks do not establish native GPU performance or
 convergence across seeds. Inspect the learned replay and lap rate before increasing
 the training budget or interpreting throughput as racing quality.

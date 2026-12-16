@@ -11,7 +11,7 @@ from .lidar import LidarConfig
 from .disparity import DisparityConfig
 from .execution import TransitionRunner
 from .layers import LayeredTrack, figure_eight_bridge
-from .maps import load_map
+from .maps import load_map, save_preview
 from .playback import play, save_recording
 
 
@@ -20,8 +20,9 @@ def main(argv=None):
                                      description="Disparity-controller drive on the bridge figure eight or a map, "
                                                  "recorded for replay")
     parser.add_argument("--map", type=Path, default=None,
-                        help="A PNG map (PNG with a JSON sidecar, or the JSON) or a layered Cartographer map "
-                             "(<prefix>_layers.json) instead of the bridge; saves outputs/<map name>.npz")
+                        help="A map image with a .yaml or .json beside it (or either of those), or a layered "
+                             "Cartographer map (<prefix>_layers.json), instead of the bridge; "
+                             "saves outputs/<map name>.npz")
     parser.add_argument("--backend", choices=("eager", "graph"), default="graph", help="Execution backend")
     parser.add_argument("--max-speed", type=float, default=1.5, help="Disparity target speed limit in m/s")
     parser.add_argument("--device", default=None, help="cpu or cuda:0; default selects available CUDA")
@@ -43,6 +44,8 @@ def main(argv=None):
     except (ValueError, OSError, KeyError) as error:
         parser.error(str(error))
     layered = isinstance(track, LayeredTrack)
+    if not layered and track.notes:
+        save_preview(track, args.output / f"{track.name}_map.png")
     sim = Simulation(track=track, device=args.device, physics_hz=args.physics_hz,
                      lidar=LidarConfig(beams=args.lidar_beams, frequency=args.lidar_hz))
     runner = TransitionRunner(sim, controller="disparity", backend=args.backend, integrator="fused",

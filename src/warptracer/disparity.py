@@ -162,10 +162,7 @@ class DisparityController:
         sim, cfg = self.sim, self.config
         ranges, valid = sim.lidar.result.values, sim.lidar.result.valid
         beams = sim.lidar.config.beams
-        # PNG maps collide with a circle enclosing the chassis, so clear that instead of half the width.
-        png_map = isinstance(sim.track, MapTrack)
-        body = np.hypot(sim.vehicle.length, sim.vehicle.width) / 2 if png_map else sim.vehicle.width / 2
-        radius = body + cfg.safety_margin
+        radius = sim.vehicle.width / 2 + cfg.safety_margin
         cap = min(cfg.range_cap, sim.lidar.config.far)
         wp.launch(extend_disparities, dim=(sim.num_envs, beams), inputs=[
             ranges, valid, self.filtered, beams, self.increment, radius,

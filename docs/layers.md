@@ -27,9 +27,10 @@ decks. Every car carries an integer layer index.
   loops, where the ramps meet the floor. Everywhere else, leaving the road is a
   wall: the deck edge over the lower road is a wall for the car on the deck, and
   the embankment beside the lower road is a wall for the car below.
-- **Collision.** Per-layer clearance fields, as for PNG maps, but tested against
-  samples of the chassis outline (5 cm apart) rather than an enclosing circle,
-  matching the disparity controller's margins.
+- **Collision.** Per-layer clearance fields tested against samples of the chassis
+  outline (5 cm apart), as on image maps, matching the disparity controller's
+  margins. The fields are conservative distances to occupied grid cells; only
+  image maps smooth their walls.
   Moves that reduce clearance at contact are rejected; moves that increase it
   are allowed, so a car touching a wall can steer away.
 - **Sensing and replay.** The grids are turned into one triangle mesh: road
@@ -115,5 +116,5 @@ disparity controller drives two laps in 120 s with zero wall contacts, and PPO
 - Imported heights are only as good as the IMU pitch, and a gap in a mapped wall
   lets the road leak out up to 2 m. Layer 0 must be flat.
 - Warp 1.17's flat-shading path scrambles meshes (it uploads 64-bit indices that
-  OpenGL reads as 32-bit), so replay draws layered tracks and PNG maps with smooth
+  OpenGL reads as 32-bit), so replay draws layered tracks and image maps with smooth
   shading (faces still look flat; quads share no vertices).

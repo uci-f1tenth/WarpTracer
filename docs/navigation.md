@@ -8,7 +8,7 @@ uv run warptracer demo
 
 This drives the bridge figure eight ([layered tracks](layers.md)) for 120 simulated
 seconds with 108 beams at 60 Hz, using CUDA when available and otherwise CPU. Add
-`--map` to drive a PNG map or a layered Cartographer map instead. Run
+`--map` to drive an image map or a layered Cartographer map instead. Run
 `uv run warptracer view outputs/bridge.npz` for native Warp playback on your GPU
 machine, or add `--video` to the demo for Colab. The NPZ retains poses, applied controls and scans; the JSON records
 controller settings and `wall_contact_substeps`. This counter counts every
@@ -39,18 +39,17 @@ directly as steering. Targets come entirely from LiDAR: there is no
 centerline-following controller or map input. The scanner stays aligned with the
 tilted chassis. A side-clearance stop is the fallback.
 
-The controller drives closed tracks only (the bridge, PNG maps and layered maps);
+The controller drives closed tracks only (the bridge, image maps and layered maps);
 the flat test room is rejected. These are prototype heuristics, not a collision
 guarantee or a racing policy. There is no reversing/recovery planner: a blocked or
 narrow situation can leave the car stopped. No map, localization, reward or PPO is used.
 
-PNG maps (`uv run warptracer demo --map maps/wavy_ring.png`) collide with a
-circle enclosing the chassis (radius about
-0.29 m), so disparities are extended by that radius plus `safety_margin`
-instead of half the car width; otherwise the chosen ray grazes the inner wall
-closer than the collision circle allows. The controller laps smooth tracks such
-as `maps/wavy_ring.png`, but tight hairpins (IV_26, berlin)
-still stop it, because it cannot reverse.
+Image maps (`uv run warptracer demo --map maps/wavy_ring.png`) collide with the
+chassis outline, as layered tracks do, so disparities are extended by half the car
+width plus `safety_margin` on both. The controller laps smooth tracks such as
+`maps/wavy_ring.png`, but tight corners still stop it, because it cannot reverse:
+in 120 s it came to a stop on nine of the other ten maps in `maps/`, `IV_26` and
+`berlin` among them, without touching a wall.
 
 We also reviewed the controller in
 [uci-f1tenth/race_stack](https://github.com/uci-f1tenth/race_stack/blob/main/disparity_extender/disparity_extender/disparity_extender.py).

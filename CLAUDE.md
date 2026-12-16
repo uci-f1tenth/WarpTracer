@@ -21,15 +21,16 @@ Run everything from the repository root; `uv` manages the single root environmen
 uv run warptracer demo                      # 120 s disparity drive on the bridge -> outputs/bridge.npz (+ .json)
 uv run warptracer demo --view               # ...then open the native Warp viewer (--video: offscreen MP4)
 uv run warptracer demo --follow             # camera tracking the car (optional altitude, default 20 m)
-uv run warptracer demo --map maps/wavy_ring.png   # PNG map (or <prefix>_layers.json) -> outputs/wavy_ring.npz
+uv run warptracer demo --map maps/wavy_ring.png   # map image (or <prefix>_layers.json) -> outputs/wavy_ring.npz
 uv run warptracer demo --seconds 60         # override one setting; see --help for the rest
 
 uv run warptracer view outputs/bridge.npz   # reopen a recording (add --video to render an MP4 instead)
 
-uv run warptracer map maps/my-track.png --resolution 0.05   # create a JSON sidecar + route preview
+uv run warptracer map maps/skirk.yaml                       # check a map (repairing it if needed) + preview
+uv run warptracer map maps/my-track.png --resolution 0.05   # no .yaml: create a JSON sidecar too
 uv run warptracer train smoke               # PPO path check on CPU; presets: smoke, gpu, large
 uv run warptracer train gpu                 # PPO on the bridge figure eight (gpu/large need CUDA)
-uv run warptracer train gpu --map maps/my-track.png         # train on a PNG map
+uv run warptracer train gpu --map maps/my-track.png         # train on a map image
 uv run warptracer train gpu --map maps/track_layers.json    # train on a layered Cartographer map from the car
 uv run warptracer evaluate --view           # evaluate outputs/ppo/checkpoint.pt (or --video)
 
@@ -111,16 +112,23 @@ via ImageIO/FFmpeg). Playback only replays recorded motion at 30 display FPS and
 never reruns physics. Rendering happens after simulation and is excluded from
 reported throughput.
 
-**Maps and PPO.** `maps.py` (`MapTrack`, `load_map`) imports occupancy PNGs
-(white = drivable) as flat tracks with 1 m walls. A PNG needs a same-stem `.json`
-sidecar giving meters per pixel. The ROS-style `.yaml` files under `maps/` are not
-read by `maps.py`. `train.py` runs batched PPO from LiDAR plus vehicle features
+**Maps and PPO.** `maps.py` (`MapTrack`, `load_map`) imports occupancy images
+(white = drivable; PNG/PGM/JPEG/BMP) as flat tracks with 1 m walls, taking the
+scale from a same-stem `.json` sidecar or ROS `.yaml` (`_find_settings` has the precedence rules). `walls.py` traces the wall
+lines and smooths them by at most half a pixel; LiDAR, replay and collision
+(`map_kernels.py`, chassis outline against the distance to those lines) share
+them. A map that fails to import as drawn is repaired by `map_repair.py` (wall
+border, crop, specks, a lap line midway between the walls); a map that imports as
+drawn keeps its pixels and lap line, which `test_map_import.py` pins.
+
+`train.py` runs batched PPO from LiDAR plus vehicle features
 (presets `smoke`/`gpu`/`large`) on the bridge figure eight by default, or `--map`. Its two
 actions are rates that move a steering and a speed setpoint (`rl_env._commands`), integrated like
 race_stack's `warporacer_node`; the speed loop in `bicycle_step` follows the speed setpoint.
 Checkpoints carry `ppo.CHECKPOINT_VERSION` (2); older ones are rejected with a retrain message.
-`rl_env.py` scores progress along the track's route. At a terminal `train` first asks whether to
-log to Weights & Biases (`--wandb`/`--no-wandb` skip the question; non-TTY stdin, as in tests and
+`rl_env.py` scores progress along the track's route, and on image maps still measures the
+reward's wall margin from the circle enclosing the chassis, not from the outline that
+collides. At a terminal `train` first asks whether to log to Weights & Biases (`--wandb`/`--no-wandb` skip the question; non-TTY stdin, as in tests and
 notebooks, never asks). Checkpoints embed the map
 geometry, so evaluation and resume restore it without the original files. See
 `docs/ppo.md` and `docs/png-maps.md`.
@@ -145,12 +153,13 @@ duration combinations so adding a new benchmark preset is a dict entry plus
 - Units throughout are meters, kilograms, seconds, radians.
 - When changing physics, tire forces, or terrain, re-run the relevant
   parity/validation tests (`test_lean.py`, `test_slope_gravity.py`, `test_layers.py`,
+  `test_map_collision.py`, `test_walls.py`,
   `test_benchmark.py`'s `validate_pair` path) — fused/graph paths are only trusted
   because they're checked against unfused eager execution.
 - `docs/` has the authoritative behavioral detail for vehicle/sensor parameters
   (`docs/reference.md`), the disparity controller (`docs/navigation.md`), benchmark
   presets/units (`docs/benchmarking.md`), playback/video (`docs/playback.md`),
-  layered tracks and Cartographer maps (`docs/layers.md`), PNG maps
+  layered tracks and Cartographer maps (`docs/layers.md`), image maps
   (`docs/png-maps.md`) and PPO (`docs/ppo.md`).
   Prefer updating these alongside behavior changes rather than duplicating detail
   in code comments.
