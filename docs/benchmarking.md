@@ -63,6 +63,10 @@ run one car:
 uv run warptracer benchmark navigation --envs 1
 ```
 
+To keep an option between runs, put it under `[benchmark]` in `warptracer.toml`
+([settings file](config.md)). The file's values override its preset; a preset or
+option you type overrides the file.
+
 | Option | Use |
 | --- | --- |
 | `--seconds 1000` | Change simulated duration per trial |

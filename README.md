@@ -48,7 +48,10 @@ For Colab, use `--video` to export an MP4. [Viewing and video details](docs/play
 | Render an MP4 for Colab | `uv run warptracer demo --video` | `outputs/bridge.mp4` |
 
 Use `--help` on any command for advanced settings; add an option only when you need
-to change something, such as `uv run warptracer demo --seconds 60`.
+to change something, such as `uv run warptracer demo --seconds 60`. To keep settings
+between runs, `uv run warptracer config` writes `warptracer.toml` with every setting
+commented out at its default (reward and PPO settings included); uncomment what you
+want to change, and typed options still win. [Settings file](docs/config.md).
 
 ## Colab
 

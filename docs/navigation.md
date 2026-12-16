@@ -68,7 +68,8 @@ Reset produces a fresh initial scan and clears the controller's filtered scan. C
 runs once per scan, with no scan copies to the CPU. Each batched car has separate
 commands and controller state and cannot see the other cars.
 
-The demo and benchmark presets use 60 Hz sensing/control. At 40 Hz, use
+The demo's controller settings are `[demo.disparity]` in the
+[settings file](config.md). The demo and benchmark presets use 60 Hz sensing/control. At 40 Hz, use
 `--lidar-hz 40 --record-fps 20` for the demo. Duration and recording intervals
 must contain whole transitions.
 
