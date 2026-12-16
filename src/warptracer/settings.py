@@ -11,6 +11,7 @@ import inspect
 from pathlib import Path
 import re
 import sys
+import textwrap
 from typing import Callable
 
 if sys.version_info >= (3, 11):
@@ -156,6 +157,106 @@ def check(command, path, parser=None):
 def read(path):
     # utf-8-sig: some Windows editors start a UTF-8 file with a byte-order mark.
     return tomllib.loads(Path(path).read_bytes().decode("utf-8-sig"))
+
+
+_HEADER = """\
+## WarpTracer settings: each command reads its own [table] below.
+##
+## Lines starting with ## explain. A line starting with a single # is a setting,
+## switched off and showing its current default: delete that # and edit the value
+## to change it.
+##
+## Anything typed on the command line wins over this file, including a preset
+## (`train smoke` beats `updates` here). "" leaves a setting at its default. Paths
+## are relative to where you run from; write them with / or in 'single quotes'.
+## `uv run warptracer config` lists what this file sets. See docs/config.md.
+"""
+
+
+def template():
+    """A settings file with every setting switched off at its current default."""
+    blocks = [_HEADER]
+    for name in COMMANDS:
+        declared = command(name)
+        parser = declared.parser()
+        tables = schema(declared, parser)
+        presets = declared.presets or {}
+        bundle = presets.get(parser.get_default("preset"), {})
+        blocks.append(_block(f"[{name}]", parser.description, tables[""], bundle, presets, None, declared.groups))
+        for section in declared.sections:
+            blocks.append(_block(f"[{name}.{section.name}]", section.help, tables[section.name],
+                                 bundle.get(section.name, {}), presets, section.name, section.groups))
+    return "\n".join(blocks)
+
+
+def _block(title, about, settings, bundle, presets, section, groups=()):
+    """A table: its description, then its settings, under group headings when it has groups."""
+    named = [key for _, keys in groups for key in keys]
+    if set(named) - set(settings) or len(named) != len(set(named)):
+        raise ValueError(f"{title}: groups name unknown or repeated settings {sorted(set(named) - set(settings))}")
+    rest = [key for key in settings if key not in named]  # a new flag lands here until it is grouped
+    parts = [*groups, *([("More settings", rest)] if rest else [])] if groups else [(None, rest)]
+    lines = _paragraph(about) + [title]
+    for heading, keys in parts:
+        if heading:
+            lines += ["", f"## --- {heading} " + "-" * max(3, 80 - len(heading)), ""]
+        for key in keys:
+            line, note = _entry(key, settings[key], bundle, presets, section)
+            if note:  # a documented setting stands apart; undocumented ones sit together
+                lines += ["", *_paragraph(note), line, ""]
+            else:
+                lines.append(line)
+    lines = [line for i, line in enumerate(lines) if line or (i and lines[i - 1])]  # no double blank lines
+    while lines[-1] == "":
+        lines.pop()
+    below = len(_paragraph(about)) + 1
+    if lines[below] == "":
+        del lines[below]  # nothing blank straight under the [table] header
+    return "\n".join(lines) + "\n"
+
+
+def _entry(key, setting, bundle, presets, section):
+    """A setting's line, switched off at its effective default, and its description."""
+    note = setting.help.strip().rstrip(".") + "." if setting.help else ""
+    if setting.choices is not None:
+        note += f" One of: {', '.join(map(str, setting.choices))}."
+    listed = []
+    for name, values in presets.items():
+        value = (values.get(section, {}) if section else values).get(key)
+        if value is not None:
+            listed.append(f"{name} {show(value)}")
+    if listed:
+        note += " Preset: " + ", ".join(listed) + "."
+    default = bundle.get(key, setting.default)
+    return f"# {key} = {_toml('' if default is None else default)}", note.strip()
+
+
+def _paragraph(text):
+    """Prose for the file: ## lines, so a single # always means a setting."""
+    return [f"## {line}" for line in textwrap.wrap(text.strip().rstrip(".") + ".", 85)] if text else []
+
+
+def main(argv=None):
+    """warptracer config: write a settings file, or list what an existing one sets."""
+    parser = argparse.ArgumentParser(prog="warptracer config",
+                                     description="Write a settings file with every setting commented out at its "
+                                                 "default, or list what an existing one sets")
+    parser.add_argument("path", nargs="?", type=Path, default=DEFAULT_FILE, help=f"default: {DEFAULT_FILE}")
+    path = parser.parse_args(argv).path
+    if not path.exists():
+        path.write_text(template(), encoding="utf-8")
+        print(f"Wrote {path}: every setting is switched off (#) at its default; delete a setting's # to change it.")
+        return
+    lines = []
+    try:
+        for name in COMMANDS:
+            flags, sections = check(command(name), path)
+            values = {**flags, **{f"{section}.{k}": v for section, part in sections.items() for k, v in part.items()}}
+            if values:
+                lines.append(f"  {name}: " + ", ".join(f"{k}={show(v)}" for k, v in values.items()))
+    except ValueError as error:
+        parser.error(str(error))
+    print(f"{path} sets:\n" + "\n".join(lines) if lines else f"{path} sets nothing; every command uses its defaults.")
 
 
 # --- Checking -------------------------------------------------------------

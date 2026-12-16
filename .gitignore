@@ -8,3 +8,5 @@ dist/
 outputs/
 # Separate local checkout; the vendored package is src/racesense3d.
 /racesense3d/
+# Your own settings (uv run warptracer config writes it); see docs/config.md.
+/warptracer.toml

@@ -1,5 +1,6 @@
 """Each command reads its own table of the settings file; typed flags still win."""
 import json
+import re
 
 import pytest
 
@@ -126,6 +127,47 @@ def test_benchmark_reads_its_section(tmp_path):
     assert report["settings"]["values"]["backend"] == "both"  # still the quick preset's
 
 
+def test_config_writes_template_once(tmp_path, capsys):
+    path = tmp_path / "warptracer.toml"
+    main(["config", str(path)])
+    text = path.read_text()
+    assert "[demo]\n" in text and "[train.episode]\n" in text and "\n# collision_penalty = 50.0\n" in text
+    assert "\n## Disparity target speed limit in m/s.\n# max_speed = 1.5\n" in text
+    assert "\n# updates = 300\n" in text  # the default gpu preset's
+    assert capsys.readouterr().out.startswith(f"Wrote {path}")
+    main(["config", str(path)])
+    assert path.read_text() == text
+    assert f"{path} sets nothing" in capsys.readouterr().out
+
+
+def test_template_matches_code_defaults(tmp_path):
+    from warptracer import settings
+    uncommented = re.sub(r"^# (\w+ = )", r"\1", settings.template(), flags=re.M)
+    path = settings_file(tmp_path, uncommented)
+    for name in settings.COMMANDS:
+        command = settings.command(name)
+        argv = ["outputs/run.npz"] if name == "view" else []
+        plain = settings.parse(command, argv)
+        filled = settings.parse(command, [*argv, "--config", str(path)])
+        flags = settings.schema(command)[""]
+        assert {key for key, setting in flags.items() if not setting.optional} <= set(filled.from_file)
+        assert {**vars(filled.args), "config": None} == vars(plain.args)
+        for section in command.sections:
+            assert section.config(**filled.sections[section.name]) == section.config(**plain.sections[section.name])
+            assert set(filled.sections[section.name]) == set(settings.schema(command)[section.name])
+
+
+def test_config_summarizes_and_checks_file(tmp_path, capsys):
+    path = settings_file(tmp_path, "[demo]\nseconds = 60\n[train.episode]\ncollision_penalty = 30\n")
+    main(["config", str(path)])
+    assert capsys.readouterr().out == (f"{path} sets:\n  demo: seconds=60.0\n"
+                                       "  train: episode.collision_penalty=30.0\n")
+    path.write_text("[demo]\nsecond = 60\n")
+    with pytest.raises(SystemExit):
+        main(["config", str(path)])
+    assert "did you mean 'seconds'" in capsys.readouterr().err
+
+
 def test_resume_ignores_file_map_and_envs(tmp_path, capsys):
     output = tmp_path / "ppo"
     main(["train", "smoke", "--updates", "1", "--output", str(output)])
@@ -155,3 +197,24 @@ def test_wandb_training_checks_the_evaluate_table_first(tmp_path, monkeypatch, c
     with pytest.raises(SystemExit) as error:
         main(["train", "smoke", "--wandb", "--config", str(config), "--output", str(tmp_path)])
     assert error.value.code == 2 and "did you mean 'follow'" in capsys.readouterr().err
+
+
+def test_template_separates_descriptions_from_settings():
+    from warptracer import settings
+    text = settings.template()
+    for line in text.splitlines():
+        if line and not line.startswith(("##", "[")):
+            assert re.fullmatch(r"# \w+ = [^#]+", line), line  # a single # only ever switches a setting off
+    assert "\n## Simulated seconds to drive.\n# seconds = 120.0\n" in text
+
+
+def test_template_groups_settings_under_headings():
+    from warptracer import settings
+    text = settings.template()
+    demo = text[text.index("[demo]\n"):text.index("[demo.disparity]")]
+    assert re.findall(r"^## --- (.+?) -+$", demo, re.M) == ["Track and driving", "Simulation and LiDAR",
+                                                             "Recording and viewing"]
+    assert demo.index("# seconds = ") < demo.index("## --- Simulation and LiDAR") < demo.index("# physics_hz = ")
+    episode = text[text.index("[train.episode]\n"):text.index("[train.ppo]")]
+    assert "## --- Reward " in episode and episode.index("## --- Reward ") < episode.index("# collision_penalty")
+    assert "## --- More settings" not in text  # every setting has a group
