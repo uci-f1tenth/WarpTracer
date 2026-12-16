@@ -16,6 +16,7 @@ from .layers import figure_eight_bridge
 from .lidar import LidarConfig
 from .maps import track_state
 from .scene import Track
+from .settings import Command, parse
 from .simulation import Simulation
 
 
@@ -164,29 +165,37 @@ def _build_parser():
                         help="quick: execution/replay; fusion: integration; batches: scaling; navigation: bridge control")
     parser.add_argument("--track", choices=("room", "bridge"), default="room",
                         help="Preset chooses the track; navigation needs the bridge")
-    parser.add_argument("--cases", nargs="+", choices=CASES)
+    parser.add_argument("--cases", nargs="+", choices=CASES, help="Workloads to time")
     parser.add_argument("--envs", nargs="+", type=int, help="Independent car counts to sweep")
     parser.add_argument("--device", default=None, help="GPU presets require CUDA; quick selects CUDA if available, else CPU")
     parser.add_argument("--backend", choices=("eager", "graph", "both"))
     parser.add_argument("--integrator", choices=("unfused", "fused", "both"))
     parser.add_argument("--substeps", type=int, default=4, help="Physics substeps per transition")
-    parser.add_argument("--lidar-beams", type=int, default=LidarConfig.beams)
+    parser.add_argument("--lidar-beams", type=int, default=LidarConfig.beams, help="Rays per scan")
     parser.add_argument("--seconds", type=float, help="Simulated seconds per car per trial")
     parser.add_argument("--warmup-seconds", type=float, default=2, help="Minimum simulated warmup seconds")
     parser.add_argument("--warmup-wall-seconds", type=float, default=2,
                         help="Minimum real warmup seconds before EACH trial; excluded from timing")
-    parser.add_argument("--trials", type=int, default=3)
-    parser.add_argument("--record-hz", type=int, default=30)
-    parser.add_argument("--output", type=Path)
+    parser.add_argument("--trials", type=int, default=3, help="Timed repeats of every variant")
+    parser.add_argument("--record-hz", type=int, default=30, help="Frames per second the recording case saves")
+    parser.add_argument("--output", type=Path, help="Report path (default: outputs/<preset>.json)")
     return parser
 
 
+COMMAND = Command("benchmark", _build_parser, presets=PRESETS,
+                  groups=(("Preset and workload", ("preset", "track", "cases", "envs")),
+                          ("Execution", ("device", "backend", "integrator", "substeps", "lidar_beams")),
+                          ("Timing", ("seconds", "warmup_seconds", "warmup_wall_seconds", "trials")),
+                          ("Recording and report", ("record_hz", "output"))))
+
+
 def _parse_args(argv):
-    """Parse options, then let the chosen preset supply defaults for anything not explicitly set."""
-    parser = _build_parser()
-    args = parser.parse_args(argv)
-    parser.set_defaults(**{"output": Path("outputs") / f"{args.preset}.json", **PRESETS[args.preset]})
-    return parser, parser.parse_args(argv)  # Explicit options override preset defaults.
+    """Options over the settings file over the chosen preset (settings.parse has the order)."""
+    resolved = parse(COMMAND, argv)
+    args = resolved.args
+    if args.output is None:
+        args.output = Path("outputs") / f"{args.preset}.json"
+    return resolved.parser, args, resolved
 
 
 def _validate(parser, args):
@@ -261,7 +270,7 @@ def _run_trials(runners, args, transitions, warmup):
 
 def main(argv=None):
     argv = list(sys.argv[1:] if argv is None else argv)
-    parser, args = _parse_args(argv)
+    parser, args, resolved = _parse_args(argv)
     _validate(parser, args)
     device = _device(parser, args)
     hz = 240 // args.substeps
@@ -281,6 +290,7 @@ def main(argv=None):
         "integrators": _both(args.integrator, ("unfused", "fused")), "physics_hz": 240,
         "substeps_per_transition": args.substeps, "lidar_hz": hz, "lidar_beams": args.lidar_beams,
         "simulated_seconds_per_trial": transitions / hz, "validation": validations,
+        "settings": resolved.record(),
         "timing_scope": "End-to-end Python submission, GPU waiting, stepping, sensors and optional host recording; excludes setup, warmup, reset, validation, rendering and disk writes",
         "results": [],
     }

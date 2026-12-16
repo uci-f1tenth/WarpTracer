@@ -141,6 +141,18 @@ def test_cli_view_dispatch_and_optional_video_path(tmp_path, monkeypatch):
     assert calls[1]["video"] is None
 
 
+def test_view_takes_its_camera_from_the_settings_file(tmp_path, monkeypatch):
+    from warptracer.cli import main
+    path = playback.save_recording(recording(), Track(), Vehicle(), tmp_path / "run.npz")
+    config = tmp_path / "settings.toml"
+    config.write_text("[view]\nfollow = 30\n")
+    calls = []
+    monkeypatch.setattr(playback, "play", lambda *a, **kw: calls.append(kw))
+    main(["view", str(path), "--config", str(config)])
+    main(["view", str(path), "--config", str(config), "--follow", "5"])
+    assert [call["follow_height"] for call in calls] == [30.0, 5.0]
+
+
 def test_recording_and_training_import_do_not_import_graphics(tmp_path):
     pytest.importorskip("torch")
     script = "import sys; from warptracer import playback; import warptracer.train; assert 'pyglet' not in sys.modules; assert 'warp.render' not in sys.modules; assert 'viser' not in sys.modules"
@@ -150,6 +162,7 @@ def test_recording_and_training_import_do_not_import_graphics(tmp_path):
 @pytest.mark.skipif(not wp.is_cuda_available(), reason="Warp OpenGL buffers require a working CUDA driver")
 def test_native_warp_offscreen_video(tmp_path):
     path = playback.save_recording(recording(), figure_eight_bridge(), Vehicle(), tmp_path / "native.npz")
+    # Run outside the checkout, so a warptracer.toml there can't change the test.
     subprocess.run([sys.executable, "-c", "from warptracer.cli import main; main()", "view", str(path), "--video"],
-                   check=True, capture_output=True, text=True, timeout=120)
+                   check=True, capture_output=True, text=True, timeout=120, cwd=tmp_path)
     assert path.with_suffix(".mp4").stat().st_size > 1000
